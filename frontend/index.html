@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Animal Intrusion Detection — Demo Frontend</title>
+    <style>
+      body { font-family: Arial, sans-serif; max-width:900px; margin:32px auto; padding:0 16px; }
+      header { margin-bottom:16px }
+      .card{ border:1px solid #ddd;padding:16px;border-radius:8px;margin-bottom:12px }
+      pre{ background:#f7f7f7;padding:12px;border-radius:6px; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Animal Intrusion Detection — Netlify Demo Frontend</h1>
+      <p>This static frontend can be hosted on Netlify. It calls a Netlify Function stub by default. For real inference, set a `BACKEND_URL` to your deployed backend (Render / Cloud Run / Railway).</p>
+    </header>
+
+    <section class="card">
+      <h2>Upload Video (demo)</h2>
+      <p>Choose a small video file and click <strong>Process (demo)</strong> to call the Netlify Function that returns a stubbed detection result.</p>
+      <input id="videoInput" type="file" accept="video/*" />
+      <div style="margin-top:8px">
+        <button id="processDemo">Process (demo)</button>
+        <button id="processBackend">Process (backend)</button>
+      </div>
+      <p style="margin-top:8px">Backend URL (optional): <input id="backendUrl" type="text" size="40" placeholder="https://your-backend.example.com/process" /></p>
+    </section>
+
+    <section class="card">
+      <h2>Result</h2>
+      <div id="result">No result yet.</div>
+    </section>
+
+    <section class="card">
+      <h2>Notes</h2>
+      <ul>
+        <li>Netlify Functions are intended for small, short-running tasks. Running heavy ML models (PyTorch/YOLO) inside Netlify Functions is not supported.</li>
+        <li>Deploy the real model-backed API as a Docker service (Render, Cloud Run, Fly.io) and set the <strong>Backend URL</strong> above.</li>
+      </ul>
+    </section>
+
+    <script>
+      const videoInput = document.getElementById('videoInput');
+      const resultEl = document.getElementById('result');
+      const backendInput = document.getElementById('backendUrl');
+
+      document.getElementById('processDemo').addEventListener('click', async () => {
+        resultEl.textContent = 'Processing (demo)...';
+        try{
+          const resp = await fetch('/.netlify/functions/detect', { method: 'POST' });
+          const json = await resp.json();
+          resultEl.innerHTML = `<pre>${JSON.stringify(json, null, 2)}</pre>`;
+        }catch(err){ resultEl.textContent = 'Demo call failed: ' + err }
+      });
+
+      document.getElementById('processBackend').addEventListener('click', async () => {
+        const url = backendInput.value.trim();
+        if(!url){ alert('Set Backend URL for real inference (or deploy backend).'); return }
+        if(!videoInput.files.length){ alert('Choose a video file first.'); return }
+
+        resultEl.textContent = 'Uploading video to backend...';
+        const fd = new FormData();
+        fd.append('video', videoInput.files[0]);
+
+        try{
+          const resp = await fetch(url, { method: 'POST', body: fd });
+          const json = await resp.json();
+          resultEl.innerHTML = `<pre>${JSON.stringify(json, null, 2)}</pre>`;
+        }catch(err){ resultEl.textContent = 'Backend call failed: ' + err }
+      });
+    </script>
+  </body>
+</html>

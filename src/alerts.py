@@ -30,7 +30,15 @@ from config import (
     TWILIO_AUTH_TOKEN,
     TWILIO_FROM_NUMBER,
     TWILIO_TO_NUMBER,
+    SMTP_SERVER,
+    SMTP_PORT,
+    SENDER_EMAIL,
+    SENDER_PASSWORD,
+    RECEIVER_EMAIL,
 )
+import smtplib
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
 
 
 class AlertManager:
@@ -51,22 +59,23 @@ class AlertManager:
         response = VoiceResponse()
         message_text = (
             f"Warning! A high-risk animal, {animal_name}, has been detected near camera {camera_id}. "
-            f"Distance to your registered location is {distance_km:.2f} kilometers. "
             "Please stay inside and stay safe."
         )
         response.say(message_text, voice="alice", language="en-US")
         return str(response)
 
-    def send_alert(self, risk_level: str, animal_name: str, distance_km: float, camera_id: str) -> dict:
+    def send_alert(self, risk_level: str, animal_name: str, distance_km: float, camera_id: str, users: list = None) -> dict:
         """Send an alert based on the evaluated risk level.
 
         LOW risk returns a dashboard notification message.
-        HIGH risk triggers a Twilio voice call when credentials are configured.
+        HIGH risk triggers a Twilio voice call and email to all registered users.
         """
+        if users is None:
+            users = []
+            
         risk_level = risk_level.upper() if risk_level else "LOW"
         alert_message = (
-            f"[{risk_level}] Animal detected: {animal_name} near {camera_id}. "
-            f"Distance: {distance_km:.2f} km."
+            f"[{risk_level}] Animal detected: {animal_name} near {camera_id}."
         )
 
         if risk_level == "LOW":
@@ -75,38 +84,119 @@ class AlertManager:
                 "message": alert_message,
             }
 
-        if not self._has_twilio_credentials() or self.client is None:
-            return {
-                "status": "disabled",
-                "message": (
-                    "High-risk alert detected, but Twilio credentials are missing or invalid. "
-                    f"Notification message: {alert_message}"
-                ),
-            }
+        twilio_statuses = []
+        email_statuses = []
+
+        # Open a single SMTP connection for all emails in this batch
+        smtp_server = None
+        if SMTP_SERVER and SMTP_PORT and SENDER_EMAIL and SENDER_PASSWORD and SENDER_EMAIL != "your_email@gmail.com":
+            try:
+                smtp_server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT)
+                smtp_server.starttls()
+                password = SENDER_PASSWORD.replace(" ", "")
+                smtp_server.login(SENDER_EMAIL, password)
+            except Exception as e:
+                print(f"Failed to connect to SMTP: {e}")
+                smtp_server = None
+
+        for user in users:
+            phone = user.get("phone")
+            email = user.get("email")
+
+            # Phone Alert
+            if phone:
+                if not self._has_twilio_credentials() or self.client is None:
+                    twilio_statuses.append(f"{user['username']}: disabled")
+                else:
+                    try:
+                        twiml = self._build_twiml(animal_name, camera_id, distance_km)
+                        call = self.client.calls.create(
+                            twiml=twiml,
+                            from_=TWILIO_FROM_NUMBER,
+                            to=phone,
+                        )
+                        twilio_statuses.append(f"{user['username']}: sent ({call.sid})")
+                    except TwilioRestException as exc:
+                        print(f"Twilio API error for {phone}: {exc}")
+                        twilio_statuses.append(f"{user['username']}: error")
+                    except Exception as exc:
+                        print(f"Twilio error for {phone}: {exc}")
+                        twilio_statuses.append(f"{user['username']}: error")
+            
+            # Email Alert
+            if email:
+                if smtp_server:
+                    email_status = self._send_email(smtp_server, animal_name, camera_id, distance_km, email)
+                else:
+                    email_status = "disabled (connection failed)"
+                email_statuses.append(f"{user['username']}: {email_status}")
+
+        # If no users, we might fall back to the config ones (optional, let's keep simple)
+        if not users:
+            # Fallback to the hardcoded config values if no database users exist
+            pass # Keep it simple, if no users, no alerts sent. Or we could fallback.
+            # I will fallback for backwards compatibility
+            if TWILIO_TO_NUMBER:
+                if not self._has_twilio_credentials() or self.client is None:
+                    twilio_statuses.append("fallback: disabled")
+                else:
+                    try:
+                        twiml = self._build_twiml(animal_name, camera_id, distance_km)
+                        call = self.client.calls.create(
+                            twiml=twiml,
+                            from_=TWILIO_FROM_NUMBER,
+                            to=TWILIO_TO_NUMBER,
+                        )
+                        twilio_statuses.append(f"fallback: sent ({call.sid})")
+                    except Exception as exc:
+                        twilio_statuses.append("fallback: error")
+            
+            if RECEIVER_EMAIL:
+                if isinstance(RECEIVER_EMAIL, list):
+                    emails = RECEIVER_EMAIL
+                else:
+                    emails = [e.strip() for e in RECEIVER_EMAIL.split(',') if e.strip()]
+                for email_address in emails:
+                    if smtp_server:
+                        email_status = self._send_email(smtp_server, animal_name, camera_id, distance_km, email_address)
+                    else:
+                        email_status = "disabled (connection failed)"
+                    email_statuses.append(f"fallback: {email_status}")
+
+        if smtp_server:
+            try:
+                smtp_server.quit()
+            except Exception:
+                pass
+
+        return {
+            "status": "processed",
+            "twilio_statuses": twilio_statuses,
+            "email_statuses": email_statuses,
+            "message": alert_message,
+        }
+
+    def _send_email(self, server, animal_name: str, camera_id: str, distance_km: float, to_email: str) -> str:
+        """Sends an email alert using an existing SMTP connection."""
+        if not to_email:
+            return "disabled (no email)"
+
+        subject = f"URGENT: High-Risk Animal Detected! ({animal_name})"
+        body = (
+            f"Warning! A high-risk animal, {animal_name}, has been detected near camera {camera_id}.\n\n"
+            "Please stay inside and stay safe."
+        )
+
+        msg = MIMEMultipart()
+        msg['From'] = SENDER_EMAIL
+        msg['To'] = to_email
+        msg['Subject'] = subject
+        msg.attach(MIMEText(body, 'plain'))
 
         try:
-            twiml = self._build_twiml(animal_name, camera_id, distance_km)
-            call = self.client.calls.create(
-                twiml=twiml,
-                from_=TWILIO_FROM_NUMBER,
-                to=TWILIO_TO_NUMBER,
-            )
-            return {
-                "status": "sent",
-                "call_sid": call.sid,
-                "message": alert_message,
-            }
-        except TwilioRestException as exc:
-            print(f"Twilio API error: {exc}")
-            return {
-                "status": "error",
-                "message": (
-                    "Twilio API error occurred. High-risk alert recorded, "
-                    "but voice call could not be placed."
-                ),
-            }
-        except Exception as exc:
-            return {
-                "status": "error",
-                "message": f"Failed to initiate Twilio voice call: {exc}",
-            }
+            text = msg.as_string()
+            server.sendmail(SENDER_EMAIL, to_email, text)
+            return "sent"
+        except Exception as e:
+            print(f"Failed to send email to {to_email}: {e}")
+            return "error"

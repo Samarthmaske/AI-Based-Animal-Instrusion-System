@@ -1,3 +1,8 @@
-Flask==3.0.3
-Werkzeug==3.0.3
-requests==2.31.0
+opencv-python
+ultralytics
+torch
+torchvision
+streamlit
+twilio
+geopy
+pandas

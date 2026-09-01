@@ -1,12 +1,40 @@
+import re
+
 try:
     from geopy.distance import geodesic
 except Exception:
     geodesic = None
 
-from config import DANGEROUS_ANIMALS
+from config import (
+    DANGEROUS_ANIMALS,
+    DOMESTIC_ANIMALS,
+    RISK_DISTANCE_THRESHOLD_BY_ANIMAL,
+    RISK_DISTANCE_THRESHOLD_KM,
+)
 
 
-def _haversine_km(a, b):
+def _normalize_label(label: str) -> str:
+    normalized = re.sub(r"[^a-z0-9_]+", "_", label.lower().strip())
+    normalized = re.sub(r"__+", "_", normalized).strip("_")
+    return normalized
+
+
+def _label_tokens(label: str) -> list[str]:
+    normalized = _normalize_label(label)
+    return [token for token in re.split(r"[\s_-]+", normalized) if token]
+
+
+def _matches_keyword_tokens(label: str, keywords: list[str]) -> bool:
+    tokens = _label_tokens(label)
+    return any(token in keywords for token in tokens)
+
+
+def _get_distance_threshold(label: str) -> float:
+    tokens = _label_tokens(label)
+    for animal_name, threshold in RISK_DISTANCE_THRESHOLD_BY_ANIMAL.items():
+        if animal_name in tokens:
+            return threshold
+    return RISK_DISTANCE_THRESHOLD_KM
     # Lightweight fallback using the haversine formula if geopy is not available.
     import math
 
@@ -47,27 +75,26 @@ def evaluate_risk(animal_name: str, distance_km: float) -> dict:
         raise ValueError("distance_km must be provided for risk evaluation.")
 
     normalized_name = animal_name.lower().strip() if animal_name else ""
-    is_dangerous = normalized_name in DANGEROUS_ANIMALS
 
-    if is_dangerous and distance_km <= 5.0:
-        return {
-            "risk_level": "HIGH",
-            "reason": f"Dangerous animal '{animal_name}' detected within {distance_km:.2f} km.",
-        }
-
-    if distance_km <= 1.0:
-        return {
-            "risk_level": "HIGH",
-            "reason": f"Animal '{animal_name}' detected very close at {distance_km:.2f} km.",
-        }
-
-    if is_dangerous and distance_km > 5.0:
+    if _matches_keyword_tokens(normalized_name, DOMESTIC_ANIMALS):
         return {
             "risk_level": "LOW",
-            "reason": f"Dangerous animal '{animal_name}' detected beyond the high-risk threshold ({distance_km:.2f} km).",
+            "reason": f"Domestic animal '{animal_name}' detected; no high-risk alert for this species.",
+        }
+
+    if _matches_keyword_tokens(normalized_name, DANGEROUS_ANIMALS) or "wild" in _label_tokens(normalized_name):
+        threshold = _get_distance_threshold(normalized_name)
+        if distance_km <= threshold:
+            return {
+                "risk_level": "HIGH",
+                "reason": f"Dangerous wildlife '{animal_name}' detected within {distance_km:.2f} km.",
+            }
+        return {
+            "risk_level": "LOW",
+            "reason": f"Dangerous wildlife '{animal_name}' detected beyond the high-risk threshold ({distance_km:.2f} km).",
         }
 
     return {
         "risk_level": "LOW",
-        "reason": f"Non-dangerous animal '{animal_name}' detected at a safe distance ({distance_km:.2f} km).",
+        "reason": f"Wildlife or unknown animal '{animal_name}' detected at a safe distance ({distance_km:.2f} km).",
     }

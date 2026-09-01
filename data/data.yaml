@@ -1,0 +1,18 @@
+train: ../dangerous_animals_dataset/train/images
+val: ../dangerous_animals_dataset/valid/images
+test: ../dangerous_animals_dataset/test/images
+
+nc: 12
+names:
+  - alligator
+  - bear
+  - boar
+  - cougar
+  - coyote
+  - deer
+  - fox
+  - moose
+  - raccoon
+  - skunk
+  - snake
+  - wolf

@@ -1,0 +1,126 @@
+import re
+import time
+from collections import defaultdict
+
+import cv2
+import numpy as np
+from ultralytics import YOLO
+
+from config import ANIMAL_KEYWORDS
+
+
+class AnimalDetector:
+    """Wraps YOLO detection and produces annotated frames for animal intrusion detection."""
+
+    DEFAULT_MODEL_PATH = "yolov8n.pt"
+    DEFAULT_COOLDOWN_SECONDS = 5.0
+
+    def __init__(self, model_path: str = None, cooldown_seconds: float = None):
+        self.model_path = model_path or self.DEFAULT_MODEL_PATH
+        self.model = YOLO(self.model_path)
+        self.cooldown_seconds = (
+            cooldown_seconds if cooldown_seconds is not None else self.DEFAULT_COOLDOWN_SECONDS
+        )
+        self.last_detection_time = defaultdict(lambda: 0.0)
+
+    def _normalize_label(self, label: str) -> str:
+        normalized = re.sub(r"[^a-z0-9_]+", "_", label.lower().strip())
+        normalized = re.sub(r"__+", "_", normalized).strip("_")
+        return normalized
+
+    def _label_tokens(self, label: str) -> list[str]:
+        return [token for token in label.split("_") if token]
+
+    def _is_animal_label(self, label: str) -> bool:
+        normalized = self._normalize_label(label)
+        tokens = self._label_tokens(normalized)
+        return "tiger" in tokens
+
+    def _normalize_tensor(self, value):
+        if hasattr(value, "cpu"):
+            value = value.cpu()
+        if hasattr(value, "numpy"):
+            value = value.numpy()
+
+        arr = np.asarray(value)
+        if arr.ndim == 0:
+            return arr
+        return arr.flatten()
+
+    def _extract_xyxy(self, xyxy):
+        xyxy_arr = self._normalize_tensor(xyxy)
+        if xyxy_arr.ndim == 1 and xyxy_arr.size == 4:
+            return xyxy_arr
+        if xyxy_arr.ndim > 1:
+            flattened = xyxy_arr.flatten()
+            if flattened.size >= 4:
+                return flattened[:4]
+        raise ValueError("Unable to extract 4 coordinates from xyxy value")
+
+    def _draw_detection(self, frame, box, label, confidence):
+        x1, y1, x2, y2 = map(int, box)
+        color = (0, 255, 0)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+
+        text = f"{label}: {confidence:.2f}"
+        text_size, _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+        text_w, text_h = text_size
+        cv2.rectangle(frame, (x1, y1 - text_h - 8), (x1 + text_w + 8, y1), color, -1)
+        cv2.putText(
+            frame,
+            text,
+            (x1 + 4, y1 - 4),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (0, 0, 0),
+            1,
+            cv2.LINE_AA,
+        )
+
+    def process_video_frame(self, frame):
+        """Process an OpenCV frame and return annotated frame plus detected animal info.
+
+        Parameters:
+            frame: BGR image frame from OpenCV.
+
+        Returns:
+            annotated_frame: Frame with drawn bounding boxes, labels, and confidences.
+            detected_animals: List of tuples [(animal_name, confidence), ...] for detections
+                that passed the animal filter.
+        """
+        results = self.model(frame)
+        annotated_frame = frame.copy()
+        detected_animals = {}
+        now = time.time()
+
+        if not results:
+            return annotated_frame, []
+
+        for result in results:
+            boxes = result.boxes
+            if boxes is None or len(boxes) == 0:
+                continue
+
+            for box in boxes:
+                cls_id = int(self._normalize_tensor(box.cls).item())
+                label = self.model.names.get(cls_id, str(cls_id)).lower()
+                confidence = float(self._normalize_tensor(box.conf).item())
+
+                if not self._is_animal_label(label):
+                    continue
+
+                # Keep the highest confidence for each animal label in the frame.
+                if label not in detected_animals or confidence > detected_animals[label]:
+                    detected_animals[label] = confidence
+
+                box_data = self._extract_xyxy(box.xyxy[0]).astype(int).tolist()
+                self._draw_detection(annotated_frame, box_data, label, confidence)
+
+        filtered_animals = []
+        for animal_label, confidence in detected_animals.items():
+            last_time = self.last_detection_time[animal_label]
+            if now - last_time >= self.cooldown_seconds:
+                filtered_animals.append((animal_label, confidence))
+                self.last_detection_time[animal_label] = now
+
+        return annotated_frame, filtered_animals
