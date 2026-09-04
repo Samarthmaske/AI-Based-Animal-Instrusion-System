@@ -35,10 +35,20 @@ from config import (
     SENDER_EMAIL,
     SENDER_PASSWORD,
     RECEIVER_EMAIL,
+    FIREBASE_CRED_PATH,
+    CAMERA_LOCATIONS,
 )
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
+import os
+
+try:
+    import firebase_admin
+    from firebase_admin import credentials, messaging, firestore
+    from geopy.distance import geodesic
+except ImportError:
+    firebase_admin = None
 
 
 class AlertManager:
@@ -51,6 +61,18 @@ class AlertManager:
                 self.client = Client(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
             except Exception:
                 self.client = None
+
+        # Initialize Firebase
+        self.db = None
+        if firebase_admin and FIREBASE_CRED_PATH and os.path.exists(FIREBASE_CRED_PATH):
+            try:
+                if not firebase_admin._apps:
+                    cred = credentials.Certificate(FIREBASE_CRED_PATH)
+                    firebase_admin.initialize_app(cred)
+                self.db = firestore.client()
+                print("Firebase initialized successfully.")
+            except Exception as e:
+                print(f"Firebase initialization failed: {e}")
 
     def _has_twilio_credentials(self) -> bool:
         return all([TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER, TWILIO_TO_NUMBER])
@@ -86,6 +108,42 @@ class AlertManager:
 
         twilio_statuses = []
         email_statuses = []
+        fcm_statuses = []
+
+        # Find camera coordinates
+        camera_coords = None
+        for cam in CAMERA_LOCATIONS:
+            if cam["id"] == camera_id:
+                camera_coords = (cam["latitude"], cam["longitude"])
+                break
+
+        # Proximity Alerts via Firebase (App)
+        if self.db and camera_coords:
+            try:
+                users_ref = self.db.collection("users")
+                docs = users_ref.stream()
+                for doc in docs:
+                    user_data = doc.to_dict()
+                    user_lat = user_data.get("latitude")
+                    user_lon = user_data.get("longitude")
+                    fcm_token = user_data.get("fcmToken")
+
+                    if user_lat and user_lon and fcm_token:
+                        user_coords = (user_lat, user_lon)
+                        dist = geodesic(camera_coords, user_coords).km
+                        if dist <= 5.0:
+                            # User is within 5km, send Push Notification
+                            message = messaging.Message(
+                                notification=messaging.Notification(
+                                    title=f"⚠️ {animal_name.capitalize()} Detected Nearby!",
+                                    body=f"A {animal_name} was detected near {camera_id} ({dist:.1f} km away). Please be careful.",
+                                ),
+                                token=fcm_token,
+                            )
+                            messaging.send(message)
+                            fcm_statuses.append(f"{user_data.get('email', 'User')}: sent")
+            except Exception as e:
+                print(f"Failed to send proximity push notifications: {e}")
 
         # Open a single SMTP connection for all emails in this batch
         smtp_server = None
@@ -173,6 +231,7 @@ class AlertManager:
             "status": "processed",
             "twilio_statuses": twilio_statuses,
             "email_statuses": email_statuses,
+            "fcm_statuses": fcm_statuses,
             "message": alert_message,
         }
 

@@ -80,8 +80,8 @@ ANIMAL_KEYWORDS = sorted(set(WILD_ANIMALS + DOMESTIC_ANIMALS + ["bird"]))
 DANGEROUS_ANIMALS = WILD_ANIMALS
 
 # Twilio credentials placeholders
-TWILIO_ACCOUNT_SID = "your_twilio_account_sid"
-TWILIO_AUTH_TOKEN = "your_twilio_auth_token"
+TWILIO_ACCOUNT_SID = "AC0481a02fb9681a02e3cc465c7c740482"
+TWILIO_AUTH_TOKEN = "2d86ff1d9c42ffa59e3f232fe0dac526"
 TWILIO_FROM_NUMBER = "+1234567890"
 TWILIO_TO_NUMBER = "+10987654321"
 
@@ -93,3 +93,5 @@ SENDER_EMAIL = "samarthmaske1234@gmail.com"
 SENDER_PASSWORD = "xxec drkt ptbw hsgq"
 RECEIVER_EMAIL = "receiver_email@example.com"
 
+# Firebase Credentials
+FIREBASE_CRED_PATH = "animal-alerts-653be-firebase-adminsdk-fbsvc-375bab2c5e.json"
