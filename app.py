@@ -48,6 +48,9 @@ if "uploaded_video_name" not in st.session_state:
 if "video_logged_animals" not in st.session_state:
     st.session_state["video_logged_animals"] = []
 
+if "last_alert_html" not in st.session_state:
+    st.session_state["last_alert_html"] = ""
+
 st.sidebar.header("Camera & Location")
 camera_names = [f"{camera['name']} ({camera['latitude']}, {camera['longitude']})" for camera in CAMERA_LOCATIONS]
 selected_camera_idx = st.sidebar.selectbox(
@@ -130,6 +133,9 @@ with tabs[0]:
     st.subheader("Live Surveillance & Processing")
     st.write("Upload a video and the system will run animal intrusion detection frame by frame.")
 
+    if st.session_state.get("last_alert_html"):
+        st.markdown(st.session_state["last_alert_html"], unsafe_allow_html=True)
+
     if video_file is not None and st.session_state["video_process_allowed"]:
         temp_path = None
         debug_display = st.empty()
@@ -196,12 +202,22 @@ with tabs[0]:
                                 st.write(alert_result)
                             else:
                                 users = get_all_users()
+                                firebase_users = st.session_state["alert_manager"].get_firebase_users()
+                                existing_emails = {u.get("email") for u in users if u.get("email")}
+                                combined_users = users.copy()
+                                for fb_u in firebase_users:
+                                    if fb_u.get("email") not in existing_emails and fb_u.get("email") != "Unknown":
+                                        combined_users.append({
+                                            "username": fb_u.get("email").split("@")[0],
+                                            "email": fb_u.get("email"),
+                                            "phone": fb_u.get("phone") if fb_u.get("phone") != "Not Provided" else None,
+                                        })
                                 alert_result = st.session_state["alert_manager"].send_alert(
                                     risk_level=risk["risk_level"],
                                     animal_name=animal_name,
                                     distance_km=distance_km,
                                     camera_id=selected_camera["id"],
-                                    users=users,
+                                    users=combined_users,
                                 )
                             st.session_state["alert_cooldown_map"][animal_name] = now
                         elif risk["risk_level"] == "HIGH":
@@ -216,14 +232,16 @@ with tabs[0]:
                             risk_messages.append(f"Alert status: {alert_result['status']}")
 
                     banner_color = "#ffcccc" if highest_risk == "HIGH" else "#ccffcc"
-                    status_display.markdown(
-                        f"<div style='padding:14px; background-color:{banner_color}; border-radius:8px;'>"
+                    banner_html = (
+                        f"<div style='padding:14px; background-color:{banner_color}; border-radius:8px; margin-bottom: 15px;'>"
                         f"<strong>Current Frame Risk:</strong> {highest_risk} <br> {'<br>'.join(risk_messages)}"
-                        f"</div>",
-                        unsafe_allow_html=True,
+                        f"</div>"
                     )
+                    status_display.markdown(banner_html, unsafe_allow_html=True)
+                    st.session_state["last_alert_html"] = banner_html
                 else:
                     status_display.info("No animal detections in the current frame.")
+                    st.session_state["last_alert_html"] = ""
 
                 if debug_mode and debug_messages:
                     debug_display.write(debug_messages)
@@ -239,6 +257,7 @@ with tabs[0]:
             st.success("Video processing completed.")
             st.session_state["video_process_allowed"] = False
             st.session_state["video_logged_animals"] = []
+            st.rerun()
         except Exception as exc:
             st.error(f"Video processing failed: {exc}")
         finally:
@@ -284,6 +303,7 @@ with tabs[1]:
     if st.button("Delete All Records"):
         delete_all_detections()
         st.success("All detection history cleared.")
+        st.rerun()
 
     detections_df = get_all_detections()
     if detections_df.empty:
@@ -316,7 +336,12 @@ with tabs[2]:
                     st.error(f"Failed to register user: {e}")
                     
     st.markdown("---")
-    st.subheader("Registered Users")
+    col1, col2 = st.columns([0.8, 0.2])
+    with col1:
+        st.subheader("Registered Users")
+    with col2:
+        if st.button("Reload Users 🔄", use_container_width=True):
+            st.rerun()
     users = get_all_users()
     if users:
         # Display users without showing passwords
@@ -346,6 +371,14 @@ with tabs[2]:
                             st.error(f"Failed to update user: {e}")
     else:
         st.info("No users registered yet.")
+
+    st.markdown("---")
+    st.subheader("Mobile App Users (Firebase)")
+    firebase_users = st.session_state["alert_manager"].get_firebase_users()
+    if firebase_users:
+        st.dataframe(firebase_users, use_container_width=True)
+    else:
+        st.info("No mobile app users found.")
 
 with tabs[3]:
     st.subheader("System Architecture & Info")

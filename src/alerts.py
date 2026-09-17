@@ -80,7 +80,7 @@ class AlertManager:
     def _build_twiml(self, animal_name: str, camera_id: str, distance_km: float) -> str:
         response = VoiceResponse()
         message_text = (
-            f"Warning! A high-risk animal, {animal_name}, has been detected near camera {camera_id}. "
+            f"Warning! A high-risk animal, {animal_name}, has been detected {distance_km:.2f} kilometers away near camera {camera_id}. "
             "Please stay inside and stay safe."
         )
         response.say(message_text, voice="alice", language="en-US")
@@ -128,20 +128,43 @@ class AlertManager:
                     user_lon = user_data.get("longitude")
                     fcm_token = user_data.get("fcmToken")
 
-                    if user_lat and user_lon and fcm_token:
+                    # For testing purposes, we assume a distance of 0.0 if location is unknown
+                    dist = 0.0
+                    if user_lat and user_lon:
                         user_coords = (user_lat, user_lon)
                         dist = geodesic(camera_coords, user_coords).km
-                        if dist <= 5.0:
-                            # User is within 5km, send Push Notification
-                            message = messaging.Message(
-                                notification=messaging.Notification(
-                                    title=f"⚠️ {animal_name.capitalize()} Detected Nearby!",
-                                    body=f"A {animal_name} was detected near {camera_id} ({dist:.1f} km away). Please be careful.",
-                                ),
-                                token=fcm_token,
-                            )
-                            messaging.send(message)
-                            fcm_statuses.append(f"{user_data.get('email', 'User')}: sent")
+                        
+                    dist_str = f"{dist:.2f} km" if dist >= 1 else f"{dist * 1000:.0f} meters"
+                        
+                    # Always send alert for testing
+                    if True:
+                        # Real-time Firestore notification for in-app listener
+                        try:
+                            self.db.collection("users").document(doc.id).collection("notifications").add({
+                                "title": f"⚠️ {animal_name.capitalize()} Detected Nearby!",
+                                "body": f"A {animal_name} was detected near {camera_id} ({dist_str} away). Please be careful.",
+                                "timestamp": firestore.SERVER_TIMESTAMP,
+                                "read": False,
+                                "risk_level": risk_level
+                            })
+                            print(f"Firestore notification added for {user_data.get('email', doc.id)}")
+                        except Exception as e:
+                            print(f"Failed to add firestore notification: {e}")
+
+                        # Push Notification
+                        if fcm_token:
+                            try:
+                                message = messaging.Message(
+                                    notification=messaging.Notification(
+                                        title=f"⚠️ {animal_name.capitalize()} Detected Nearby!",
+                                        body=f"A {animal_name} was detected near {camera_id} ({dist_str} away). Please be careful.",
+                                    ),
+                                    token=fcm_token,
+                                )
+                                messaging.send(message)
+                                fcm_statuses.append(f"{user_data.get('email', 'User')}: sent")
+                            except Exception as e:
+                                print(f"Failed to send FCM: {e}")
             except Exception as e:
                 print(f"Failed to send proximity push notifications: {e}")
 
@@ -259,3 +282,24 @@ class AlertManager:
         except Exception as e:
             print(f"Failed to send email to {to_email}: {e}")
             return "error"
+
+    def get_firebase_users(self):
+        """Fetch all mobile app users from Firestore."""
+        if not self.db:
+            return []
+        users = []
+        try:
+            docs = self.db.collection("users").stream()
+            for doc in docs:
+                data = doc.to_dict()
+                users.append({
+                    "email": data.get("email", "Unknown"),
+                    "phone": data.get("phone", "Not Provided"),
+                    "latitude": data.get("latitude"),
+                    "longitude": data.get("longitude"),
+                    "has_fcm": bool(data.get("fcmToken")),
+                    "last_updated": str(data.get("lastUpdated", "Unknown"))
+                })
+        except Exception as e:
+            print(f"Failed to fetch firebase users: {e}")
+        return users

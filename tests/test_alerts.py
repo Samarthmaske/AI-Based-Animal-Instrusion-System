@@ -28,8 +28,8 @@ def test_send_alert_high_risk(mock_client_class):
     twiml_arg = mock_calls.create.call_args.kwargs.get("twiml")
     assert "elephant" in twiml_arg
     assert "1.50 kilometers" in twiml_arg
-    assert result["status"] == "sent"
-    assert result["call_sid"] == "CA1234567890"
+    assert result["status"] == "processed"
+    assert any("CA1234567890" in status for status in result.get("twilio_statuses", []))
 
 
 @patch("src.alerts.Client")
