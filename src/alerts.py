@@ -37,6 +37,8 @@ from config import (
     RECEIVER_EMAIL,
     FIREBASE_CRED_PATH,
     CAMERA_LOCATIONS,
+    RISK_DISTANCE_THRESHOLD_KM,
+    RISK_DISTANCE_THRESHOLD_BY_ANIMAL,
 )
 import smtplib
 from email.mime.text import MIMEText
@@ -136,8 +138,9 @@ class AlertManager:
                         
                     dist_str = f"{dist:.2f} km" if dist >= 1 else f"{dist * 1000:.0f} meters"
                         
-                    # Always send alert for testing
-                    if True:
+                    # Only send proximity alerts if user is within the risk threshold distance
+                    threshold = RISK_DISTANCE_THRESHOLD_BY_ANIMAL.get(animal_name.lower(), RISK_DISTANCE_THRESHOLD_KM)
+                    if dist <= threshold:
                         # Real-time Firestore notification for in-app listener
                         try:
                             self.db.collection("users").document(doc.id).collection("notifications").add({
