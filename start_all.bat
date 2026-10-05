@@ -9,7 +9,7 @@ start "Streamlit Backend" cmd /k ".\.venv\Scripts\python.exe -m streamlit run ap
 
 echo [2/2] Starting Flutter Web Client on port 8080...
 cd "cliend side flutter app"
-start "Flutter Frontend" cmd /k "flutter run -d web-server --web-port 8080"
+start "Flutter Frontend" cmd /k "flutter run -d web-server --web-port 8080 --release"
 
 echo.
 echo Both applications have been launched in separate windows!

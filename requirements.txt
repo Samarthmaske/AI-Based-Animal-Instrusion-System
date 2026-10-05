@@ -7,3 +7,4 @@ twilio
 geopy
 pandas
 firebase-admin
+yt-dlp

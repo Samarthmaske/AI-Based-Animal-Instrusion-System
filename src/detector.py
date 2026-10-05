@@ -17,7 +17,11 @@ class AnimalDetector:
 
     def __init__(self, model_path: str = None, cooldown_seconds: float = None):
         self.model_path = model_path or self.DEFAULT_MODEL_PATH
-        self.model = YOLO(self.model_path)
+        # Hot-reload trigger
+        # Support multiple models separated by comma for ensemble detection
+        model_paths = [p.strip() for p in self.model_path.split(",") if p.strip()]
+        self.models = [YOLO(p) for p in model_paths]
+        
         self.cooldown_seconds = (
             cooldown_seconds if cooldown_seconds is not None else self.DEFAULT_COOLDOWN_SECONDS
         )
@@ -31,10 +35,13 @@ class AnimalDetector:
     def _label_tokens(self, label: str) -> list[str]:
         return [token for token in label.split("_") if token]
 
-    def _is_animal_label(self, label: str) -> bool:
+    def _is_animal_label(self, label: str, detect_only_dangerous: bool = False) -> bool:
+        from config import DANGEROUS_ANIMALS
         normalized = self._normalize_label(label)
         tokens = self._label_tokens(normalized)
-        return "tiger" in tokens
+        if detect_only_dangerous:
+            return any(t in DANGEROUS_ANIMALS for t in tokens)
+        return any(t in ANIMAL_KEYWORDS for t in tokens)
 
     def _normalize_tensor(self, value):
         if hasattr(value, "cpu"):
@@ -77,7 +84,7 @@ class AnimalDetector:
             cv2.LINE_AA,
         )
 
-    def process_video_frame(self, frame):
+    def process_video_frame(self, frame, detect_only_dangerous: bool = False, min_confidence: float = 0.70):
         """Process an OpenCV frame and return annotated frame plus detected animal info.
 
         Parameters:
@@ -88,33 +95,46 @@ class AnimalDetector:
             detected_animals: List of tuples [(animal_name, confidence), ...] for detections
                 that passed the animal filter.
         """
-        results = self.model(frame)
         annotated_frame = frame.copy()
         detected_animals = {}
         now = time.time()
+        # DEBUG: log to a file
+        with open("debug_confidence.txt", "a") as f:
+            f.write(f"process_video_frame called with min_confidence: {min_confidence}\n")
 
-        if not results:
-            return annotated_frame, []
-
-        for result in results:
-            boxes = result.boxes
-            if boxes is None or len(boxes) == 0:
+        for model in self.models:
+            results = model(frame)
+            if not results:
                 continue
 
-            for box in boxes:
-                cls_id = int(self._normalize_tensor(box.cls).item())
-                label = self.model.names.get(cls_id, str(cls_id)).lower()
-                confidence = float(self._normalize_tensor(box.conf).item())
-
-                if not self._is_animal_label(label):
+            for result in results:
+                boxes = result.boxes
+                if boxes is None or len(boxes) == 0:
                     continue
 
-                # Keep the highest confidence for each animal label in the frame.
-                if label not in detected_animals or confidence > detected_animals[label]:
-                    detected_animals[label] = confidence
+                for box in boxes:
+                    cls_id = int(self._normalize_tensor(box.cls).item())
+                    label = model.names.get(cls_id, str(cls_id)).lower()
+                    confidence = float(self._normalize_tensor(box.conf).item())
 
-                box_data = self._extract_xyxy(box.xyxy[0]).astype(int).tolist()
-                self._draw_detection(annotated_frame, box_data, label, confidence)
+                    if not self._is_animal_label(label, detect_only_dangerous):
+                        continue
+                    
+                    # Ignore low-confidence detections based on user setting
+                    if confidence < min_confidence:
+                        with open("debug_confidence.txt", "a") as f:
+                            f.write(f"Skipped {label} with confidence {confidence} < {min_confidence}\n")
+                        continue
+                    else:
+                        with open("debug_confidence.txt", "a") as f:
+                            f.write(f"Kept {label} with confidence {confidence} >= {min_confidence}\n")
+
+                    # Keep the highest confidence for each animal label in the frame.
+                    if label not in detected_animals or confidence > detected_animals[label]:
+                        detected_animals[label] = confidence
+
+                    box_data = self._extract_xyxy(box.xyxy[0]).astype(int).tolist()
+                    self._draw_detection(annotated_frame, box_data, label, confidence)
 
         filtered_animals = []
         for animal_label, confidence in detected_animals.items():

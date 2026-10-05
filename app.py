@@ -30,6 +30,11 @@ def load_animal_detector(model_path: str = "yolov8n.pt"):
 st.set_page_config(page_title="Animal Intrusion Detection", layout="wide")
 init_db()
 
+st.sidebar.header("System Controls")
+if st.sidebar.button("🔄 Clear Cache & Reload App", use_container_width=True):
+    st.cache_resource.clear()
+    st.rerun()
+
 if "animal_detector" not in st.session_state:
     st.session_state["animal_detector"] = load_animal_detector()
 
@@ -42,8 +47,8 @@ if "alert_cooldown_map" not in st.session_state:
 if "video_process_allowed" not in st.session_state:
     st.session_state["video_process_allowed"] = False
 
-if "uploaded_video_name" not in st.session_state:
-    st.session_state["uploaded_video_name"] = None
+if "current_source_id" not in st.session_state:
+    st.session_state["current_source_id"] = None
 
 if "video_logged_animals" not in st.session_state:
     st.session_state["video_logged_animals"] = []
@@ -68,12 +73,16 @@ user_longitude = st.sidebar.number_input("Longitude", value=77.5945660, format="
 user_coords = (user_latitude, user_longitude)
 
 st.sidebar.markdown("---")
-model_path = st.sidebar.text_input("YOLO Model Path", value="yolov8n.pt")
+model_path = st.sidebar.text_area("YOLO Model Path", value="yolov8n.pt", height=100)
 st.sidebar.caption("Use a custom YOLO model if you need wildlife classes such as tiger, lion, or elephant.")
 if "animal_detector_model_path" not in st.session_state or st.session_state["animal_detector_model_path"] != model_path:
     import os
-    if not os.path.exists(model_path) and model_path != "yolov8n.pt":
-        st.sidebar.error(f"Model file not found: {model_path}. Defaulting to yolov8n.pt")
+    # Split by comma and check if at least one file exists or is the default
+    paths = [p.strip() for p in model_path.split(",")]
+    missing = [p for p in paths if not os.path.exists(p) and p != "yolov8n.pt"]
+    
+    if missing:
+        st.sidebar.error(f"Model file(s) not found: {', '.join(missing)}. Defaulting to yolov8n.pt")
         fallback_path = "yolov8n.pt"
         st.session_state["animal_detector"] = load_animal_detector(model_path=fallback_path)
         st.session_state["animal_detector_model_path"] = fallback_path
@@ -82,8 +91,31 @@ if "animal_detector_model_path" not in st.session_state or st.session_state["ani
         st.session_state["animal_detector_model_path"] = model_path
 
 st.sidebar.markdown("---")
-video_file = st.sidebar.file_uploader("Upload Surveillance Video", type=["mp4", "avi"])
-process_video = st.sidebar.button("Start Processing Video")
+st.sidebar.subheader("Video Source")
+source_type = st.sidebar.radio("Select Video Source", ["Upload Video", "YouTube Stream", "Webcam / IP Camera"])
+
+video_file = None
+youtube_url = ""
+camera_stream = ""
+
+if source_type == "Upload Video":
+    video_file = st.sidebar.file_uploader("Upload Surveillance Video", type=["mp4", "avi"])
+elif source_type == "YouTube Stream":
+    youtube_url = st.sidebar.text_input("YouTube Video/Live URL")
+elif source_type == "Webcam / IP Camera":
+    camera_stream = st.sidebar.text_input("RTSP/HTTP URL or Device ID (e.g., 0)", value="0")
+    st.sidebar.caption("Use '0' for local webcam, or RTSP/HTTP URL for IP Camera.")
+
+is_processing = st.session_state.get("video_process_allowed", False)
+if is_processing:
+    if st.sidebar.button("Stop Surveillance 🛑"):
+        st.session_state["video_process_allowed"] = False
+        st.rerun()
+else:
+    if st.sidebar.button("Start Surveillance ▶️"):
+        st.session_state["video_process_allowed"] = True
+        st.session_state["video_logged_animals"] = []
+        st.rerun()
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("YOLOv8 Training")
@@ -96,11 +128,13 @@ training_output = st.sidebar.empty()
 
 st.sidebar.markdown("---")
 debug_mode = st.sidebar.checkbox("Enable Debug Mode")
+detect_only_dangerous = st.sidebar.checkbox("Detect Only Dangerous Animals", value=False)
+min_confidence = st.sidebar.slider("Minimum Confidence Threshold", min_value=0.1, max_value=1.0, value=0.70, step=0.05)
 
 st.sidebar.markdown("---")
 st.sidebar.markdown(
     """
-    <a href="http://localhost/Projects/BCTL/index.php" target="_blank" style="text-decoration: none;">
+    <a href="https://wildlife-conservation-blockchain-production-cbf9.up.railway.app/" target="_blank" style="text-decoration: none;">
         <div style="background: linear-gradient(135deg, #1e90ff, #00bfff); color: white; padding: 12px 20px; text-align: center; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 16px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); margin-bottom: 10px;">
             🌍 Wildlife Activities
         </div>
@@ -109,14 +143,18 @@ st.sidebar.markdown(
     unsafe_allow_html=True
 )
 
-if video_file is not None:
-    if st.session_state["uploaded_video_name"] != video_file.name:
-        st.session_state["uploaded_video_name"] = video_file.name
-        st.session_state["video_process_allowed"] = False
-        st.session_state["video_logged_animals"] = []
+current_source_id = None
+if source_type == "Upload Video" and video_file is not None:
+    current_source_id = video_file.name
+elif source_type == "YouTube Stream" and youtube_url:
+    current_source_id = youtube_url
+elif source_type == "Webcam / IP Camera" and camera_stream:
+    current_source_id = camera_stream
 
-    if process_video:
-        st.session_state["video_process_allowed"] = True
+if current_source_id is not None:
+    if st.session_state.get("current_source_id") != current_source_id:
+        st.session_state["current_source_id"] = current_source_id
+        st.session_state["video_process_allowed"] = False
         st.session_state["video_logged_animals"] = []
 
 st.title("AI-Based Animal Intrusion Detection & Alert System")
@@ -131,20 +169,44 @@ tabs = st.tabs(["Live Surveillance & Processing", "Detection History & Logs", "U
 
 with tabs[0]:
     st.subheader("Live Surveillance & Processing")
-    st.write("Upload a video and the system will run animal intrusion detection frame by frame.")
+    st.write("Process live streams or recorded video for animal intrusion detection.")
 
     if st.session_state.get("last_alert_html"):
         st.markdown(st.session_state["last_alert_html"], unsafe_allow_html=True)
 
-    if video_file is not None and st.session_state["video_process_allowed"]:
+    if st.session_state.get("video_process_allowed"):
+        video_source_path = None
         temp_path = None
         debug_display = st.empty()
         try:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=Path(video_file.name).suffix) as tmp_file:
-                tmp_file.write(video_file.read())
-                temp_path = tmp_file.name
+            if source_type == "Upload Video" and video_file is not None:
+                with tempfile.NamedTemporaryFile(delete=False, suffix=Path(video_file.name).suffix) as tmp_file:
+                    tmp_file.write(video_file.read())
+                    temp_path = tmp_file.name
+                video_source_path = temp_path
+            elif source_type == "YouTube Stream" and youtube_url:
+                with st.spinner("Extracting YouTube stream..."):
+                    import yt_dlp
+                    ydl_opts = {'format': 'bestvideo/best', 'quiet': True}
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info_dict = ydl.extract_info(youtube_url, download=False)
+                        video_source_path = info_dict.get('url', None)
+            elif source_type == "Webcam / IP Camera" and camera_stream:
+                if camera_stream.isdigit():
+                    video_source_path = int(camera_stream)
+                else:
+                    video_source_path = camera_stream
+            
+            if video_source_path is None:
+                st.warning("Please provide a valid video source.")
+                st.stop()
 
-            capture = cv2.VideoCapture(temp_path)
+            capture = cv2.VideoCapture(video_source_path)
+            
+            # Reduce internal buffer to avoid lag on live streams
+            if source_type != "Upload Video":
+                capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
             frame_display = st.empty()
             status_display = st.empty()
             progress_bar = st.progress(0)
@@ -153,11 +215,16 @@ with tabs[0]:
             st.session_state["alert_cooldown_map"] = st.session_state.get("alert_cooldown_map", {})
 
             while capture.isOpened():
+                # Skip frames for live sources to keep up with real-time
+                if source_type != "Upload Video":
+                    for _ in range(4):
+                        capture.grab()
+
                 success, frame = capture.read()
                 if not success:
                     break
 
-                annotated_frame, detections = st.session_state["animal_detector"].process_video_frame(frame)
+                annotated_frame, detections = st.session_state["animal_detector"].process_video_frame(frame, detect_only_dangerous, min_confidence)
                 debug_messages = []
                 if detections:
                     risk_messages = []
@@ -195,10 +262,11 @@ with tabs[0]:
                         if risk["risk_level"] == "HIGH":
                             highest_risk = "HIGH"
 
-                        if risk["risk_level"] == "HIGH" and alert_allowed:
+                        should_alert = True
+                        if should_alert and alert_allowed:
                             if debug_mode:
-                                st.success("DEBUG: Twilio Call Skipped")
-                                alert_result = {"status": "skipped", "message": "DEBUG: Twilio Call Skipped"}
+                                st.success("DEBUG: Alert Skipped")
+                                alert_result = {"status": "skipped", "message": "DEBUG: Alert Skipped"}
                                 st.write(alert_result)
                             else:
                                 users = get_all_users()
@@ -218,9 +286,10 @@ with tabs[0]:
                                     distance_km=distance_km,
                                     camera_id=selected_camera["id"],
                                     users=combined_users,
+                                    detect_only_dangerous=detect_only_dangerous
                                 )
                             st.session_state["alert_cooldown_map"][animal_name] = now
-                        elif risk["risk_level"] == "HIGH":
+                        elif should_alert:
                             alert_result = {"status": "suppressed", "message": "Alert suppressed by cooldown."}
                         else:
                             alert_result = {"status": "logged", "message": "Low risk logged."}
@@ -293,10 +362,10 @@ with tabs[0]:
                         st.sidebar.warning("Could not auto-load the trained model. You can set the model path manually.")
                 except Exception as exc:
                     st.sidebar.error(f"Training failed: {exc}")
-    elif video_file is not None:
-        st.info("Video uploaded. Click 'Start Processing Video' to begin.")
+    elif current_source_id is not None:
+        st.info("Video source selected. Click 'Start Surveillance' to begin.")
     else:
-        st.info("Upload a surveillance video to start frame-by-frame detection.")
+        st.info("Select a video source to start frame-by-frame detection.")
 
 with tabs[1]:
     st.subheader("Detection History & Logs")
