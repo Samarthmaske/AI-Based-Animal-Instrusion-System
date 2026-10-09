@@ -5,6 +5,9 @@ from pathlib import Path
 import cv2
 import streamlit as st
 
+import numpy as np
+import urllib.request
+
 from config import CAMERA_LOCATIONS
 from src.alerts import AlertManager
 from src.database import (
@@ -20,6 +23,34 @@ from src.database import (
 from src.detector import AnimalDetector
 from src.risk_engine import calculate_distance, evaluate_risk
 from src.train import train_yolov8
+from src.phone_stream import PhoneCameraManager, FastLiveCapture
+
+
+def normalize_stream_url(raw_url: str) -> str:
+    """Auto-correct common IP camera stream URLs (e.g. adding /video endpoint)."""
+    url = str(raw_url).strip()
+    if not url or url.isdigit():
+        return url
+    if not (url.startswith("http://") or url.startswith("https://") or url.startswith("rtsp://")):
+        url = "http://" + url
+    # Android IP Webcam app endpoint normalization
+    if ":8080" in url and not any(url.endswith(ep) for ep in ["/video", "/videofeed", "/shot.jpg"]):
+        url = url.rstrip("/") + "/video"
+    # DroidCam endpoint normalization
+    if ":4747" in url and not any(url.endswith(ep) for ep in ["/video", "/mjpegfeed"]):
+        url = url.rstrip("/") + "/video"
+    return url
+
+
+def fetch_http_frame(url: str):
+    """Fallback frame grabber for HTTP snapshot endpoints like /shot.jpg."""
+    try:
+        req = urllib.request.urlopen(url, timeout=1.5)
+        arr = np.frombuffer(req.read(), dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        return frame
+    except Exception:
+        return None
 
 
 @st.cache_resource
@@ -29,9 +60,10 @@ def load_animal_detector(model_path: str = "yolov8n.pt"):
 
 st.set_page_config(page_title="Animal Intrusion Detection", layout="wide")
 init_db()
+phone_mgr = PhoneCameraManager.get_instance(8088)
 
 st.sidebar.header("System Controls")
-if st.sidebar.button("🔄 Clear Cache & Reload App", use_container_width=True):
+if st.sidebar.button("🔄 Clear Cache & Reload App", width="stretch"):
     st.cache_resource.clear()
     st.rerun()
 
@@ -56,30 +88,158 @@ if "video_logged_animals" not in st.session_state:
 if "last_alert_html" not in st.session_state:
     st.session_state["last_alert_html"] = ""
 
-st.sidebar.header("Camera & Location")
-camera_names = [f"{camera['name']} ({camera['latitude']}, {camera['longitude']})" for camera in CAMERA_LOCATIONS]
-selected_camera_idx = st.sidebar.selectbox(
-    "Select Camera Location",
-    list(range(len(CAMERA_LOCATIONS))),
-    format_func=lambda i: camera_names[i],
+st.sidebar.header("Video Source & Camera")
+source_type = st.sidebar.radio(
+    "Select Video Source",
+    ["Upload Video", "YouTube Stream", "Webcam / IP Camera", "📱 Phone Camera (Wireless / Online)"]
 )
-selected_camera = CAMERA_LOCATIONS[selected_camera_idx]
-camera_coords = (selected_camera["latitude"], selected_camera["longitude"])
+
+video_file = None
+youtube_url = ""
+camera_stream = ""
+phone_method = "browser"
+phone_stream_url = ""
+
+camera_names = [f"{camera['name']} ({camera['latitude']}, {camera['longitude']})" for camera in CAMERA_LOCATIONS]
+
+if source_type == "Upload Video":
+    video_file = st.sidebar.file_uploader("Upload Surveillance Video", type=["mp4", "avi"])
+    selected_camera_idx = st.sidebar.selectbox(
+        "Camera Location Preset",
+        list(range(len(CAMERA_LOCATIONS))),
+        format_func=lambda i: camera_names[i],
+    )
+    selected_camera = CAMERA_LOCATIONS[selected_camera_idx]
+
+elif source_type == "YouTube Stream":
+    youtube_url = st.sidebar.text_input("YouTube Video/Live URL")
+    selected_camera_idx = st.sidebar.selectbox(
+        "Camera Location Preset",
+        list(range(len(CAMERA_LOCATIONS))),
+        format_func=lambda i: camera_names[i],
+    )
+    selected_camera = CAMERA_LOCATIONS[selected_camera_idx]
+
+elif source_type == "Webcam / IP Camera":
+    camera_stream = st.sidebar.text_input("CCTV / RTSP Stream URL or Device ID", value="0")
+    st.sidebar.caption("Use '0' for USB/built-in webcam, or RTSP/HTTP URL for CCTV camera.")
+    selected_camera_idx = st.sidebar.selectbox(
+        "Select CCTV Camera Preset",
+        list(range(len(CAMERA_LOCATIONS))),
+        format_func=lambda i: camera_names[i],
+    )
+    selected_camera = CAMERA_LOCATIONS[selected_camera_idx]
+
+elif source_type == "📱 Phone Camera (Wireless / Online)":
+    phone_url = phone_mgr.get_browser_stream_url()
+    selected_camera = {
+        "id": "phone_camera",
+        "name": "Mobile Phone Camera",
+        "latitude": 12.9715987,
+        "longitude": 77.594566,
+    }
+    phone_method = st.sidebar.radio(
+        "Phone Connection Mode",
+        ["🌐 Instant Phone Browser (Zero Apps!)", "📶 IP Webcam / DroidCam / Stream URL"],
+        index=0
+    )
+    if phone_method.startswith("🌐"):
+        st.sidebar.markdown(
+            f"""
+            <div style="background-color: #1e2638; padding: 12px; border-radius: 8px; border: 1px solid #3b82f6; margin-bottom: 8px;">
+                <b style="color: #60a5fa;">📲 Connect Your Phone Wirelessly:</b><br>
+                1. On your phone (Chrome/Safari), open:<br>
+                <a href="{phone_url}" target="_blank" style="color: #34d399; font-weight: bold; font-size: 15px;">👉 {phone_url}</a><br>
+                <small style="color: #94a3b8;">(Connect to same Wi-Fi or phone hotspot)</small><br>
+                2. Tap <b>'Start Camera'</b> & allow GPS location.<br>
+                3. Click <b>'Start Surveillance ▶️'</b> below!
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+        if phone_mgr.has_active_stream():
+            st.sidebar.success("✅ Phone Camera connected and streaming live!")
+        else:
+            st.sidebar.info("⏳ Waiting for phone stream (open link & tap 'Start Camera')...")
+    else:
+        phone_stream_url = st.sidebar.text_input(
+            "Phone Stream URL",
+            value="http://192.168.1.100:8080/video",
+            help="For Android 'IP Webcam' app (http://IP:8080/video) or DroidCam (http://IP:4747/video)"
+        )
+        st.sidebar.caption("💡 Tip: Open 'IP Webcam' app on phone, tap 'Start server', and enter the URL shown on your phone.")
 
 st.sidebar.markdown("---")
-st.sidebar.subheader("User GPS Coordinates")
-user_latitude = st.sidebar.number_input("Latitude", value=12.9715987, format="%.6f")
-user_longitude = st.sidebar.number_input("Longitude", value=77.5945660, format="%.6f")
-user_coords = (user_latitude, user_longitude)
+st.sidebar.subheader("Camera GPS Coordinates")
+
+# Dynamically determine default coordinates for the active camera/source
+phone_loc = phone_mgr.get_phone_location()
+if source_type == "📱 Phone Camera (Wireless / Online)":
+    if phone_loc:
+        target_cam_lat, target_cam_lon = phone_loc
+        st.sidebar.success(f"📱 Synced with Mobile Phone Live GPS: {phone_loc[0]:.6f}, {phone_loc[1]:.6f}")
+    else:
+        target_cam_lat, target_cam_lon = 12.9715987, 77.5945660
+        st.sidebar.caption("📱 Mobile Camera Mode (Awaiting live phone GPS or edit manually below)")
+elif source_type == "Webcam / IP Camera":
+    target_cam_lat = selected_camera["latitude"]
+    target_cam_lon = selected_camera["longitude"]
+    st.sidebar.caption(f"📹 Synced with CCTV Camera ({selected_camera['name']})")
+else:
+    target_cam_lat = selected_camera["latitude"]
+    target_cam_lon = selected_camera["longitude"]
+    st.sidebar.caption(f"🎥 Synced with {selected_camera['name']}")
+
+if "camera_lat_input" not in st.session_state:
+    st.session_state["camera_lat_input"] = float(target_cam_lat)
+if "camera_lon_input" not in st.session_state:
+    st.session_state["camera_lon_input"] = float(target_cam_lon)
+
+camera_mode_key = f"{source_type}_{selected_camera.get('id')}_{phone_loc}"
+if st.session_state.get("last_camera_mode_key") != camera_mode_key:
+    st.session_state["last_camera_mode_key"] = camera_mode_key
+    st.session_state["camera_lat_input"] = float(target_cam_lat)
+    st.session_state["camera_lon_input"] = float(target_cam_lon)
+
+camera_latitude = st.sidebar.number_input(
+    "Latitude",
+    format="%.6f",
+    key="camera_lat_input"
+)
+camera_longitude = st.sidebar.number_input(
+    "Longitude",
+    format="%.6f",
+    key="camera_lon_input"
+)
+camera_coords = (camera_latitude, camera_longitude)
+
+with st.sidebar.expander("🏡 Protected Farm / Resident Zone (Reference)", expanded=False):
+    user_latitude = st.number_input("Farm Latitude", value=12.9715987, format="%.6f", key="farm_lat_ref")
+    user_longitude = st.number_input("Farm Longitude", value=77.5945660, format="%.6f", key="farm_lon_ref")
+    user_coords = (user_latitude, user_longitude)
 
 st.sidebar.markdown("---")
-model_path = st.sidebar.text_area("YOLO Model Path", value="yolov8n.pt", height=100)
-st.sidebar.caption("Use a custom YOLO model if you need wildlife classes such as tiger, lion, or elephant.")
+st.sidebar.subheader("YOLO Wildlife Detection Model")
+model_presets = {
+    "🦁 All Wild Animals (YOLO-World + Tiger Specialist)": "yolov8s-worldv2.pt, runs/detect/runs/tiger_detector/weights/best.pt",
+    "🌍 YOLO-World (Open-Vocabulary All Wildlife)": "yolov8s-worldv2.pt",
+    "🐅 Tiger Specialist (best.pt)": "runs/detect/runs/tiger_detector/weights/best.pt",
+    "🐘 Base COCO Model (yolov8n.pt)": "yolov8n.pt",
+    "⚙️ Custom Model Path(s)": "custom",
+}
+selected_preset = st.sidebar.selectbox("Select Model Mode", list(model_presets.keys()), index=0)
+preset_path = model_presets[selected_preset]
+
+if preset_path == "custom":
+    model_path = st.sidebar.text_area("YOLO Model Path(s) (comma-separated)", value="yolov8s-worldv2.pt, yolov8n.pt", height=70)
+else:
+    model_path = preset_path
+    st.sidebar.caption(f"Active weights: `{model_path}`")
+
 if "animal_detector_model_path" not in st.session_state or st.session_state["animal_detector_model_path"] != model_path:
     import os
-    # Split by comma and check if at least one file exists or is the default
     paths = [p.strip() for p in model_path.split(",")]
-    missing = [p for p in paths if not os.path.exists(p) and p != "yolov8n.pt"]
+    missing = [p for p in paths if not os.path.exists(p) and p not in ["yolov8n.pt", "yolov8s-worldv2.pt"]]
     
     if missing:
         st.sidebar.error(f"Model file(s) not found: {', '.join(missing)}. Defaulting to yolov8n.pt")
@@ -89,22 +249,6 @@ if "animal_detector_model_path" not in st.session_state or st.session_state["ani
     else:
         st.session_state["animal_detector"] = load_animal_detector(model_path=model_path)
         st.session_state["animal_detector_model_path"] = model_path
-
-st.sidebar.markdown("---")
-st.sidebar.subheader("Video Source")
-source_type = st.sidebar.radio("Select Video Source", ["Upload Video", "YouTube Stream", "Webcam / IP Camera"])
-
-video_file = None
-youtube_url = ""
-camera_stream = ""
-
-if source_type == "Upload Video":
-    video_file = st.sidebar.file_uploader("Upload Surveillance Video", type=["mp4", "avi"])
-elif source_type == "YouTube Stream":
-    youtube_url = st.sidebar.text_input("YouTube Video/Live URL")
-elif source_type == "Webcam / IP Camera":
-    camera_stream = st.sidebar.text_input("RTSP/HTTP URL or Device ID (e.g., 0)", value="0")
-    st.sidebar.caption("Use '0' for local webcam, or RTSP/HTTP URL for IP Camera.")
 
 is_processing = st.session_state.get("video_process_allowed", False)
 if is_processing:
@@ -130,6 +274,7 @@ st.sidebar.markdown("---")
 debug_mode = st.sidebar.checkbox("Enable Debug Mode")
 detect_only_dangerous = st.sidebar.checkbox("Detect Only Dangerous Animals", value=False)
 min_confidence = st.sidebar.slider("Minimum Confidence Threshold", min_value=0.1, max_value=1.0, value=0.70, step=0.05)
+frame_skip = st.sidebar.select_slider("Frame Step (Processing Speed)", options=[1, 2, 3, 4], value=2, help="Process every Nth frame. Step 2 or 3 gives 2x-3x faster, smoother surveillance playback on CPU.")
 
 st.sidebar.markdown("---")
 st.sidebar.markdown(
@@ -150,6 +295,8 @@ elif source_type == "YouTube Stream" and youtube_url:
     current_source_id = youtube_url
 elif source_type == "Webcam / IP Camera" and camera_stream:
     current_source_id = camera_stream
+elif source_type == "📱 Phone Camera (Wireless / Online)":
+    current_source_id = "phone_browser" if phone_method.startswith("🌐") else phone_stream_url
 
 if current_source_id is not None:
     if st.session_state.get("current_source_id") != current_source_id:
@@ -177,13 +324,23 @@ with tabs[0]:
     if st.session_state.get("video_process_allowed"):
         video_source_path = None
         temp_path = None
+        is_phone_browser = False
+        capture = None
         debug_display = st.empty()
         try:
             if source_type == "Upload Video" and video_file is not None:
-                with tempfile.NamedTemporaryFile(delete=False, suffix=Path(video_file.name).suffix) as tmp_file:
-                    tmp_file.write(video_file.read())
-                    temp_path = tmp_file.name
-                video_source_path = temp_path
+                if (
+                    "cached_temp_video_path" not in st.session_state
+                    or st.session_state.get("cached_temp_video_name") != video_file.name
+                    or not Path(st.session_state.get("cached_temp_video_path", "")).exists()
+                ):
+                    with st.spinner("Preparing surveillance video..."):
+                        with tempfile.NamedTemporaryFile(delete=False, suffix=Path(video_file.name).suffix) as tmp_file:
+                            video_file.seek(0)
+                            tmp_file.write(video_file.read())
+                            st.session_state["cached_temp_video_path"] = tmp_file.name
+                            st.session_state["cached_temp_video_name"] = video_file.name
+                video_source_path = st.session_state["cached_temp_video_path"]
             elif source_type == "YouTube Stream" and youtube_url:
                 with st.spinner("Extracting YouTube stream..."):
                     import yt_dlp
@@ -196,40 +353,109 @@ with tabs[0]:
                     video_source_path = int(camera_stream)
                 else:
                     video_source_path = camera_stream
-            
-            if video_source_path is None:
-                st.warning("Please provide a valid video source.")
-                st.stop()
+            elif source_type == "📱 Phone Camera (Wireless / Online)":
+                if phone_method.startswith("🌐"):
+                    is_phone_browser = True
+                else:
+                    video_source_path = phone_stream_url
 
-            capture = cv2.VideoCapture(video_source_path)
-            
-            # Reduce internal buffer to avoid lag on live streams
-            if source_type != "Upload Video":
-                capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            is_snapshot_stream = False
+            snapshot_url = None
+
+            if not is_phone_browser:
+                if video_source_path is None or str(video_source_path).strip() == "":
+                    st.warning("Please provide a valid video source.")
+                    st.session_state["video_process_allowed"] = False
+                    st.stop()
+
+                if isinstance(video_source_path, str) and not video_source_path.isdigit():
+                    video_source_path = normalize_stream_url(video_source_path)
+
+                with st.spinner("Connecting to camera stream..."):
+                    if source_type == "Upload Video":
+                        capture = cv2.VideoCapture(video_source_path)
+                    else:
+                        # Use threaded, bufferless fast capture for live streams (IP Webcam, RTSP, DroidCam)
+                        capture = FastLiveCapture(video_source_path, max_width=640)
+
+                if not capture.isOpened():
+                    st.error(
+                        f"❌ **Could not connect to camera/stream at:** `{video_source_path}`\n\n"
+                        "**Troubleshooting Checklist:**\n"
+                        "1. **Check IP Webcam on phone:** Is the server started? (Scroll down and tap **'Start server'** at bottom of the app).\n"
+                        "2. **Check Wi-Fi Network:** Both your phone and laptop/PC must be connected to the **same Wi-Fi or phone mobile hotspot**.\n"
+                        "3. **Check Stream URL:** IP Webcam usually streams at `http://<phone_ip>:8080/video`. (e.g. `http://192.168.1.100:8080/video`).\n"
+                        "4. **Zero-App Alternative:** You can also switch to **`🌐 Instant Phone Browser (Zero Apps!)`** in the sidebar to stream directly from Chrome/Safari without any app!"
+                    )
+                    st.session_state["video_process_allowed"] = False
+                    st.stop()
 
             frame_display = st.empty()
             status_display = st.empty()
+            active_cam_label = "Mobile Live Video" if is_phone_browser else selected_camera.get("name", "Camera")
+            status_display.info(f"🎥 Surveillance active ({source_type}) | 📍 Camera GPS: {camera_coords[0]:.6f}, {camera_coords[1]:.6f} ({active_cam_label})")
             progress_bar = st.progress(0)
-            frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0) if (capture and source_type == "Upload Video") else 0
             frame_index = 0
             st.session_state["alert_cooldown_map"] = st.session_state.get("alert_cooldown_map", {})
 
-            while capture.isOpened():
-                # Skip frames for live sources to keep up with real-time
-                if source_type != "Upload Video":
-                    for _ in range(4):
-                        capture.grab()
+            phone_mgr = PhoneCameraManager.get_instance(8088) if is_phone_browser else None
+            last_annotated_frame = None
+            last_detections = []
 
-                success, frame = capture.read()
-                if not success:
+            while (is_phone_browser or (capture and capture.isOpened())):
+                if not st.session_state.get("video_process_allowed"):
                     break
 
-                annotated_frame, detections = st.session_state["animal_detector"].process_video_frame(frame, detect_only_dangerous, min_confidence)
+                if is_phone_browser:
+                    frame = phone_mgr.get_latest_frame()
+                    if frame is None:
+                        status_display.warning(f"⏳ Waiting for phone camera stream... Open [{phone_mgr.get_browser_stream_url()}]({phone_mgr.get_browser_stream_url()}) on your phone and tap 'Start Camera'.")
+                        time.sleep(0.2)
+                        continue
+                    success = True
+                    # Real-time update from phone's live GPS if transmitting
+                    live_phone_loc = phone_mgr.get_phone_location()
+                    if live_phone_loc:
+                        camera_coords = live_phone_loc
+                else:
+                    if source_type == "Upload Video" and frame_skip > 1:
+                        for _ in range(frame_skip - 1):
+                            capture.grab()
+                            frame_index += 1
+
+                    success, frame = capture.read()
+                    if not success:
+                        if source_type != "Upload Video":
+                            time.sleep(0.02)
+                            continue
+                        break
+
+                # Optimize frame resolution for high-speed CPU inference (max 640px width)
+                if frame is not None and frame.shape[1] > 640:
+                    h = int(frame.shape[0] * (640 / frame.shape[1]))
+                    frame = cv2.resize(frame, (640, h), interpolation=cv2.INTER_LINEAR)
+
+                # Process AI detections using frame_skip cadence for smooth high-speed streaming
+                should_run_detection = (frame_index % frame_skip == 0)
+                if should_run_detection:
+                    annotated_frame, detections = st.session_state["animal_detector"].process_video_frame(
+                        frame, detect_only_dangerous=detect_only_dangerous, min_confidence=float(min_confidence)
+                    )
+                    last_annotated_frame = annotated_frame
+                    last_detections = detections
+                else:
+                    detections = last_detections
+                    annotated_frame = frame if last_annotated_frame is None else last_annotated_frame
                 debug_messages = []
                 if detections:
                     risk_messages = []
                     highest_risk = "LOW"
                     for animal_name, confidence in detections:
+                        # Strictly enforce minimum confidence threshold
+                        if confidence < min_confidence:
+                            continue
+
                         if animal_name in st.session_state["video_logged_animals"]:
                             continue
 
@@ -250,7 +476,7 @@ with tabs[0]:
                             confidence=confidence,
                             risk_level=risk["risk_level"],
                             camera_id=selected_camera["id"],
-                            camera_loc=f"{camera_coords[0]}, {camera_coords[1]}",
+                            camera_loc=f"{camera_coords[0]:.6f}, {camera_coords[1]:.6f}",
                             distance_km=distance_km,
                         )
                         st.session_state["video_logged_animals"].append(animal_name)
@@ -286,7 +512,8 @@ with tabs[0]:
                                     distance_km=distance_km,
                                     camera_id=selected_camera["id"],
                                     users=combined_users,
-                                    detect_only_dangerous=detect_only_dangerous
+                                    detect_only_dangerous=detect_only_dangerous,
+                                    confidence=confidence
                                 )
                             st.session_state["alert_cooldown_map"][animal_name] = now
                         elif should_alert:
@@ -317,13 +544,14 @@ with tabs[0]:
                 else:
                     debug_display.empty()
 
-                frame_display.image(cv2.cvtColor(annotated_frame, cv2.COLOR_BGR2RGB), channels="RGB", use_container_width=True)
+                frame_display.image(cv2.cvtColor(annotated_frame, cv2.COLOR_BGR2RGB), channels="RGB", width='stretch')
                 frame_index += 1
                 if frame_count > 0:
                     progress_bar.progress(min(frame_index / frame_count, 1.0))
 
-            capture.release()
-            st.success("Video processing completed.")
+            if capture is not None:
+                capture.release()
+            st.success("Surveillance stream stopped.")
             st.session_state["video_process_allowed"] = False
             st.session_state["video_logged_animals"] = []
             st.rerun()
@@ -409,13 +637,13 @@ with tabs[2]:
     with col1:
         st.subheader("Registered Users")
     with col2:
-        if st.button("Reload Users 🔄", use_container_width=True):
+        if st.button("Reload Users 🔄", width="stretch"):
             st.rerun()
     users = get_all_users()
     if users:
         # Display users without showing passwords
         display_users = [{"ID": u["id"], "Username": u["username"], "Phone": u["phone"], "Email": u["email"]} for u in users]
-        st.dataframe(display_users, use_container_width=True)
+        st.dataframe(display_users, width="stretch")
         
         st.markdown("---")
         st.subheader("Edit User")
@@ -445,7 +673,7 @@ with tabs[2]:
     st.subheader("Mobile App Users (Firebase)")
     firebase_users = st.session_state["alert_manager"].get_firebase_users()
     if firebase_users:
-        st.dataframe(firebase_users, use_container_width=True)
+        st.dataframe(firebase_users, width="stretch")
     else:
         st.info("No mobile app users found.")
 

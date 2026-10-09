@@ -22,10 +22,27 @@ class AnimalDetector:
         model_paths = [p.strip() for p in self.model_path.split(",") if p.strip()]
         self.models = [YOLO(p) for p in model_paths]
         
+        # Configure YOLO-World models if open-vocabulary detection is used
+        from config import DANGEROUS_ANIMALS, DOMESTIC_ANIMALS
+        for model in self.models:
+            if hasattr(model, "set_classes"):
+                try:
+                    model.set_classes(DANGEROUS_ANIMALS + DOMESTIC_ANIMALS)
+                except Exception as e:
+                    print(f"Note: YOLO-World classes not initialized: {e}")
+        
         self.cooldown_seconds = (
             cooldown_seconds if cooldown_seconds is not None else self.DEFAULT_COOLDOWN_SECONDS
         )
         self.last_detection_time = defaultdict(lambda: 0.0)
+
+        # Pre-warm models so inference starts immediately without initial PyTorch compilation lag
+        dummy = np.zeros((320, 320, 3), dtype=np.uint8)
+        for model in self.models:
+            try:
+                model(dummy, imgsz=320, verbose=False)
+            except Exception:
+                pass
 
     def _normalize_label(self, label: str) -> str:
         normalized = re.sub(r"[^a-z0-9_]+", "_", label.lower().strip())
@@ -36,12 +53,21 @@ class AnimalDetector:
         return [token for token in label.split("_") if token]
 
     def _is_animal_label(self, label: str, detect_only_dangerous: bool = False) -> bool:
-        from config import DANGEROUS_ANIMALS
+        from config import DANGEROUS_ANIMALS, ANIMAL_KEYWORDS
         normalized = self._normalize_label(label)
-        tokens = self._label_tokens(normalized)
-        if detect_only_dangerous:
-            return any(t in DANGEROUS_ANIMALS for t in tokens)
-        return any(t in ANIMAL_KEYWORDS for t in tokens)
+        tokens = set(self._label_tokens(normalized))
+        target_list = DANGEROUS_ANIMALS if detect_only_dangerous else ANIMAL_KEYWORDS
+
+        # 1. Exact match
+        if normalized in target_list:
+            return True
+        # 2. Token match (e.g. "tiger" in ["bengal", "tiger"])
+        if any(t in target_list for t in tokens):
+            return True
+        # 3. Substring match (e.g. "boar" in "wild_boar" or "tiger" in "tiger_cub")
+        if any(animal in normalized for animal in target_list):
+            return True
+        return False
 
     def _normalize_tensor(self, value):
         if hasattr(value, "cpu"):
@@ -98,12 +124,9 @@ class AnimalDetector:
         annotated_frame = frame.copy()
         detected_animals = {}
         now = time.time()
-        # DEBUG: log to a file
-        with open("debug_confidence.txt", "a") as f:
-            f.write(f"process_video_frame called with min_confidence: {min_confidence}\n")
 
         for model in self.models:
-            results = model(frame)
+            results = model(frame, imgsz=480, conf=float(min_confidence), verbose=False)
             if not results:
                 continue
 
@@ -122,12 +145,7 @@ class AnimalDetector:
                     
                     # Ignore low-confidence detections based on user setting
                     if confidence < min_confidence:
-                        with open("debug_confidence.txt", "a") as f:
-                            f.write(f"Skipped {label} with confidence {confidence} < {min_confidence}\n")
                         continue
-                    else:
-                        with open("debug_confidence.txt", "a") as f:
-                            f.write(f"Kept {label} with confidence {confidence} >= {min_confidence}\n")
 
                     # Keep the highest confidence for each animal label in the frame.
                     if label not in detected_animals or confidence > detected_animals[label]:

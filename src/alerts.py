@@ -90,7 +90,7 @@ class AlertManager:
         response.say(message_text, voice="alice", language="en-US")
         return str(response)
 
-    def send_alert(self, risk_level: str, animal_name: str, distance_km: float, camera_id: str, users: list = None, detect_only_dangerous: bool = False) -> dict:
+    def send_alert(self, risk_level: str, animal_name: str, distance_km: float, camera_id: str, users: list = None, detect_only_dangerous: bool = False, confidence: float = None) -> dict:
         """Send an alert based on the evaluated risk level.
 
         LOW risk returns a dashboard notification message.
@@ -140,11 +140,12 @@ class AlertManager:
                     threshold = RISK_DISTANCE_THRESHOLD_BY_ANIMAL.get(animal_name.lower(), RISK_DISTANCE_THRESHOLD_KM)
                     if True: # dist <= threshold:  # Bypassed so ALL users receive the alert for testing
                         # Real-time Firestore notification for in-app listener
+                        conf_str = f" ({int(confidence * 100)}% Conf)" if confidence is not None else ""
                         animal_text = f"dangerous animal {animal_name}" if detect_only_dangerous else f"animal {animal_name}"
                         try:
                             self.db.collection("users").document(doc.id).collection("notifications").add({
-                                "title": f"⚠️ {animal_name.capitalize()} Detected Nearby!",
-                                "body": f"A {animal_text} was detected near {camera_id}. Please be careful.",
+                                "title": f"⚠️ {animal_name.capitalize()}{conf_str} Detected Nearby!",
+                                "body": f"A {animal_text} was detected near {camera_id}{conf_str}. Please be careful.",
                                 "timestamp": firestore.SERVER_TIMESTAMP,
                                 "read": False,
                                 "risk_level": risk_level
@@ -158,8 +159,8 @@ class AlertManager:
                             try:
                                 message = messaging.Message(
                                     notification=messaging.Notification(
-                                        title=f"⚠️ {animal_name.capitalize()} Detected Nearby!",
-                                        body=f"A {animal_text} was detected near {camera_id}. Please be careful.",
+                                        title=f"⚠️ {animal_name.capitalize()}{conf_str} Detected Nearby!",
+                                        body=f"A {animal_text} was detected near {camera_id}{conf_str}. Please be careful.",
                                     ),
                                     token=fcm_token,
                                 )
