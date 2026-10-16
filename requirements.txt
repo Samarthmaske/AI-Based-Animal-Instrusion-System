@@ -1,4 +1,4 @@
-opencv-python
+opencv-python-headless
 ultralytics
 torch
 torchvision
@@ -8,3 +8,5 @@ geopy
 pandas
 firebase-admin
 yt-dlp
+requests
+numpy

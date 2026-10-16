@@ -79,22 +79,36 @@ DOMESTIC_ANIMALS = [
 ANIMAL_KEYWORDS = sorted(set(WILD_ANIMALS + DOMESTIC_ANIMALS + ["bird"]))
 DANGEROUS_ANIMALS = WILD_ANIMALS
 
-# Twilio credentials placeholders
-TWILIO_ACCOUNT_SID = "AC0481a02fb9681a02e3cc465c7c740482"
-TWILIO_AUTH_TOKEN = "2d86ff1d9c42ffa59e3f232fe0dac526"
-TWILIO_FROM_NUMBER = "+1234567890"
-TWILIO_TO_NUMBER = "+917276123098"
+import os
+
+def _get_setting(key: str, default: str) -> str:
+    """Read configuration from environment variable, Streamlit secrets, or fallback default."""
+    val = os.getenv(key)
+    if val:
+        return val
+    try:
+        import streamlit as st
+        if hasattr(st, "secrets") and key in st.secrets:
+            return str(st.secrets[key])
+    except Exception:
+        pass
+    return default
+
+# Twilio credentials
+TWILIO_ACCOUNT_SID = _get_setting("TWILIO_ACCOUNT_SID", "AC67a24562d4b26956c0ff9d975260fe67")
+TWILIO_AUTH_TOKEN = _get_setting("TWILIO_AUTH_TOKEN", "ab4d8f92918526594519bf57267e3d66")
+TWILIO_FROM_NUMBER = _get_setting("TWILIO_FROM_NUMBER", "+17372583742")
+TWILIO_TO_NUMBER = _get_setting("TWILIO_TO_NUMBER", "+917276123098")
 
 # Fast2SMS Credentials
-FAST2SMS_API_KEY = "fBidXFeE2DrZdHO8LDMK40r2asm7aQAYShXKa9EC4PnE2Bdjm4jz1Cfsk4Jj"
+FAST2SMS_API_KEY = _get_setting("FAST2SMS_API_KEY", "fBidXFeE2DrZdHO8LDMK40r2asm7aQAYShXKa9EC4PnE2Bdjm4jz1Cfsk4Jj")
 
-# Email credentials placeholders
-SMTP_SERVER = "smtp.gmail.com"
-SMTP_PORT = 587
-SENDER_EMAIL = "samarthmaske1234@gmail.com"
-# Use an App Password if using Gmail, not your actual account password
-SENDER_PASSWORD = "xxec drkt ptbw hsgq"
-RECEIVER_EMAIL = "receiver_email@example.com"
+# Email credentials
+SMTP_SERVER = _get_setting("SMTP_SERVER", "smtp.gmail.com")
+SMTP_PORT = int(_get_setting("SMTP_PORT", "587"))
+SENDER_EMAIL = _get_setting("SENDER_EMAIL", "samarthmaske1234@gmail.com")
+SENDER_PASSWORD = _get_setting("SENDER_PASSWORD", "xxec drkt ptbw hsgq")
+RECEIVER_EMAIL = _get_setting("RECEIVER_EMAIL", "receiver_email@example.com")
 
 # Firebase Credentials
-FIREBASE_CRED_PATH = "animal-alerts-653be-firebase-adminsdk-fbsvc-375bab2c5e.json"
+FIREBASE_CRED_PATH = _get_setting("FIREBASE_CRED_PATH", "animal-alerts-653be-firebase-adminsdk-fbsvc-375bab2c5e.json")

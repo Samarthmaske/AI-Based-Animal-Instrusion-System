@@ -2,10 +2,12 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install system deps for common Python packages
+# Install system deps for OpenCV, ffmpeg, and common utilities
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
-    libgl1-mesa-glx \
+    libgl1 \
+    libglib2.0-0 \
+    ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./
@@ -15,5 +17,5 @@ COPY . .
 
 EXPOSE 8501
 
-# Run Streamlit app — this image is suitable to deploy the full app (backend) to Render/Cloud Run
-CMD ["streamlit", "run", "app.py", "--server.port", "8501", "--server.address", "0.0.0.0"]
+# Run Streamlit app with dynamic port fallback ($PORT for Render/Cloud Run, default 8501)
+CMD ["sh", "-c", "streamlit run app.py --server.port=${PORT:-8501} --server.address=0.0.0.0 --server.enableCORS=false --server.enableXsrfProtection=false"]

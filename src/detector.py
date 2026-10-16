@@ -1,3 +1,4 @@
+import os
 import re
 import time
 from collections import defaultdict
@@ -12,14 +13,27 @@ from config import ANIMAL_KEYWORDS
 class AnimalDetector:
     """Wraps YOLO detection and produces annotated frames for animal intrusion detection."""
 
-    DEFAULT_MODEL_PATH = "yolov8n.pt"
+    DEFAULT_MODEL_PATH = "models/best.pt, yolov8n.pt" if os.path.exists("models/best.pt") else ("runs/detect/runs/tiger_detector/weights/best.pt, yolov8n.pt" if os.path.exists("runs/detect/runs/tiger_detector/weights/best.pt") else "yolov8n.pt")
     DEFAULT_COOLDOWN_SECONDS = 5.0
 
     def __init__(self, model_path: str = None, cooldown_seconds: float = None):
         self.model_path = model_path or self.DEFAULT_MODEL_PATH
-        # Hot-reload trigger
         # Support multiple models separated by comma for ensemble detection
-        model_paths = [p.strip() for p in self.model_path.split(",") if p.strip()]
+        raw_paths = [p.strip() for p in self.model_path.split(",") if p.strip()]
+        model_paths = []
+        for p in raw_paths:
+            if "best.pt" in p:
+                if os.path.exists("models/best.pt"):
+                    model_paths.append("models/best.pt")
+                elif os.path.exists("runs/detect/runs/tiger_detector/weights/best.pt"):
+                    model_paths.append("runs/detect/runs/tiger_detector/weights/best.pt")
+                else:
+                    print(f"Notice: Tiger model weights {p} not found. Skipping specialist model.")
+            else:
+                model_paths.append(p)
+        if not model_paths:
+            model_paths = ["yolov8n.pt"]
+
         self.models = [YOLO(p) for p in model_paths]
         
         # Configure YOLO-World models if open-vocabulary detection is used
@@ -153,6 +167,10 @@ class AnimalDetector:
 
                     box_data = self._extract_xyxy(box.xyxy[0]).astype(int).tolist()
                     self._draw_detection(annotated_frame, box_data, label, confidence)
+
+        # If tiger model detected 'tiger', suppress any false 'zebra' misclassification from base COCO model
+        if "tiger" in detected_animals and "zebra" in detected_animals:
+            del detected_animals["zebra"]
 
         filtered_animals = []
         for animal_label, confidence in detected_animals.items():

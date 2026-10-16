@@ -1,5 +1,18 @@
 .venv/ 
 __pycache__/ 
-*.pt 
+*.py[cod]
+*$py.class
 *.zip 
 tiger_dataset/ 
+weights/
+runs/
+data/*.db
+data/*.sqlite
+scratch/
+*.mp4
+*.avi
+*.mov
+
+# Keep models/best.pt (5.9MB custom trained tiger model)
+*.pt
+!models/best.pt

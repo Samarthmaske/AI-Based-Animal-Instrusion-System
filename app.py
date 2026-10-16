@@ -1,6 +1,22 @@
+import sys
+import os
 import time
 import tempfile
 from pathlib import Path
+
+# Silence harmless Windows asyncio ConnectionResetError (WinError 10054) on browser reload/disconnect
+if sys.platform == "win32":
+    try:
+        from asyncio.proactor_events import _ProactorBasePipeTransport
+        _orig_call_connection_lost = _ProactorBasePipeTransport._call_connection_lost
+        def _silent_call_connection_lost(self, exc):
+            try:
+                _orig_call_connection_lost(self, exc)
+            except (ConnectionResetError, OSError):
+                pass
+        _ProactorBasePipeTransport._call_connection_lost = _silent_call_connection_lost
+    except Exception:
+        pass
 
 import cv2
 import streamlit as st
@@ -31,6 +47,8 @@ def normalize_stream_url(raw_url: str) -> str:
     url = str(raw_url).strip()
     if not url or url.isdigit():
         return url
+    if os.path.exists(url) or (len(url) > 2 and url[1] == ":" and url[2] in ("\\", "/")):
+        return url
     if not (url.startswith("http://") or url.startswith("https://") or url.startswith("rtsp://")):
         url = "http://" + url
     # Android IP Webcam app endpoint normalization
@@ -53,8 +71,11 @@ def fetch_http_frame(url: str):
         return None
 
 
+DEFAULT_ACTIVE_MODEL = "runs/detect/runs/tiger_detector/weights/best.pt, yolov8n.pt"
+
+
 @st.cache_resource
-def load_animal_detector(model_path: str = "yolov8n.pt"):
+def load_animal_detector(model_path: str = DEFAULT_ACTIVE_MODEL):
     return AnimalDetector(model_path=model_path)
 
 
@@ -65,6 +86,13 @@ phone_mgr = PhoneCameraManager.get_instance(8088)
 st.sidebar.header("System Controls")
 if st.sidebar.button("🔄 Clear Cache & Reload App", width="stretch"):
     st.cache_resource.clear()
+    st.session_state.clear()
+    import importlib
+    import config
+    import src.alerts
+    importlib.reload(config)
+    importlib.reload(src.alerts)
+    st.session_state["alert_manager"] = src.alerts.AlertManager()
     st.rerun()
 
 if "animal_detector" not in st.session_state:
@@ -220,10 +248,12 @@ with st.sidebar.expander("🏡 Protected Farm / Resident Zone (Reference)", expa
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("YOLO Wildlife Detection Model")
+tiger_weights = "models/best.pt" if os.path.exists("models/best.pt") else ("runs/detect/runs/tiger_detector/weights/best.pt" if os.path.exists("runs/detect/runs/tiger_detector/weights/best.pt") else "models/best.pt")
 model_presets = {
-    "🦁 All Wild Animals (YOLO-World + Tiger Specialist)": "yolov8s-worldv2.pt, runs/detect/runs/tiger_detector/weights/best.pt",
+    "🐅 Tiger Specialist + Wildlife (best.pt + yolov8n.pt)": f"{tiger_weights}, yolov8n.pt",
+    "🐅 Tiger Specialist Only (best.pt)": tiger_weights,
+    "🦁 All Wild Animals (YOLO-World + Tiger Specialist)": f"yolov8s-worldv2.pt, {tiger_weights}",
     "🌍 YOLO-World (Open-Vocabulary All Wildlife)": "yolov8s-worldv2.pt",
-    "🐅 Tiger Specialist (best.pt)": "runs/detect/runs/tiger_detector/weights/best.pt",
     "🐘 Base COCO Model (yolov8n.pt)": "yolov8n.pt",
     "⚙️ Custom Model Path(s)": "custom",
 }
@@ -259,6 +289,7 @@ else:
     if st.sidebar.button("Start Surveillance ▶️"):
         st.session_state["video_process_allowed"] = True
         st.session_state["video_logged_animals"] = []
+        st.session_state["alert_cooldown_map"] = {}
         st.rerun()
 
 st.sidebar.markdown("---")
@@ -273,7 +304,7 @@ training_output = st.sidebar.empty()
 st.sidebar.markdown("---")
 debug_mode = st.sidebar.checkbox("Enable Debug Mode")
 detect_only_dangerous = st.sidebar.checkbox("Detect Only Dangerous Animals", value=False)
-min_confidence = st.sidebar.slider("Minimum Confidence Threshold", min_value=0.1, max_value=1.0, value=0.70, step=0.05)
+min_confidence = st.sidebar.slider("Minimum Confidence Threshold", min_value=0.1, max_value=1.0, value=0.45, step=0.05)
 frame_skip = st.sidebar.select_slider("Frame Step (Processing Speed)", options=[1, 2, 3, 4], value=2, help="Process every Nth frame. Step 2 or 3 gives 2x-3x faster, smoother surveillance playback on CPU.")
 
 st.sidebar.markdown("---")
@@ -344,7 +375,7 @@ with tabs[0]:
             elif source_type == "YouTube Stream" and youtube_url:
                 with st.spinner("Extracting YouTube stream..."):
                     import yt_dlp
-                    ydl_opts = {'format': 'bestvideo/best', 'quiet': True}
+                    ydl_opts = {'format': 'bestvideo/best', 'quiet': True, 'no_warnings': True}
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                         info_dict = ydl.extract_info(youtube_url, download=False)
                         video_source_path = info_dict.get('url', None)
@@ -368,7 +399,7 @@ with tabs[0]:
                     st.session_state["video_process_allowed"] = False
                     st.stop()
 
-                if isinstance(video_source_path, str) and not video_source_path.isdigit():
+                if source_type != "Upload Video" and isinstance(video_source_path, str) and not video_source_path.isdigit():
                     video_source_path = normalize_stream_url(video_source_path)
 
                 with st.spinner("Connecting to camera stream..."):
@@ -524,8 +555,10 @@ with tabs[0]:
                         risk_messages.append(
                             f"{animal_name.title()} ({confidence:.2f}) - {risk['risk_level']} - {risk['reason']}"
                         )
-                        if alert_result["status"] not in {"sent", "logged"}:
-                            risk_messages.append(f"Alert status: {alert_result['status']}")
+                        if alert_result.get("twilio_statuses"):
+                            risk_messages.append(f"Phone Alert: {', '.join(alert_result['twilio_statuses'])}")
+                        elif alert_result.get("status") not in {"sent", "logged"}:
+                            risk_messages.append(f"Alert status: {alert_result.get('status')}")
 
                     banner_color = "#ffcccc" if highest_risk == "HIGH" else "#ccffcc"
                     banner_html = (
@@ -633,12 +666,31 @@ with tabs[2]:
                     st.error(f"Failed to register user: {e}")
                     
     st.markdown("---")
-    col1, col2 = st.columns([0.8, 0.2])
+    col1, col2, col3 = st.columns([0.6, 0.2, 0.2])
     with col1:
         st.subheader("Registered Users")
     with col2:
         if st.button("Reload Users 🔄", width="stretch"):
             st.rerun()
+    with col3:
+        if st.button("Sync Mobile 📥", width="stretch", help="Import all Firebase mobile users into registered users"):
+            firebase_users = st.session_state["alert_manager"].get_firebase_users()
+            current_users = get_all_users()
+            existing_emails = {u["email"] for u in current_users if u.get("email")}
+            count = 0
+            for fb_u in firebase_users:
+                fb_email = fb_u.get("email")
+                if fb_email and fb_email != "Unknown" and fb_email not in existing_emails:
+                    uname = fb_email.split("@")[0]
+                    phone = fb_u.get("phone") if fb_u.get("phone") != "Not Provided" else ""
+                    register_user(uname, phone, fb_email, "default123")
+                    count += 1
+            if count > 0:
+                st.success(f"Successfully imported {count} mobile user(s) into database!")
+            else:
+                st.info("All mobile users are already in the database.")
+            st.rerun()
+
     users = get_all_users()
     if users:
         # Display users without showing passwords
@@ -647,7 +699,7 @@ with tabs[2]:
         
         st.markdown("---")
         st.subheader("Edit User")
-        user_to_edit = st.selectbox("Select User to Edit", users, format_func=lambda u: f"{u['id']} - {u['username']}")
+        user_to_edit = st.selectbox("Select User to Edit", users, format_func=lambda u: f"{u['id']} - {u['username']} ({u['email']})")
         if user_to_edit:
             with st.form("edit_form"):
                 edit_username = st.text_input("Username", value=user_to_edit["username"])
@@ -667,13 +719,40 @@ with tabs[2]:
                         except Exception as e:
                             st.error(f"Failed to update user: {e}")
     else:
-        st.info("No users registered yet.")
+        st.info("No users registered yet. Register a user in the form above, or click 'Sync Mobile 📥' to import mobile app users.")
 
     st.markdown("---")
     st.subheader("Mobile App Users (Firebase)")
     firebase_users = st.session_state["alert_manager"].get_firebase_users()
     if firebase_users:
-        st.dataframe(firebase_users, width="stretch")
+        display_fb = [{k: v for k, v in u.items() if k != "id"} for u in firebase_users]
+        st.dataframe(display_fb, width="stretch")
+        
+        with st.expander("✏️ Edit Mobile App User (Firebase)"):
+            fb_to_edit = st.selectbox(
+                "Select Mobile User to Edit",
+                firebase_users,
+                format_func=lambda u: f"{u.get('email', 'User')} ({u.get('phone', 'No Phone')})"
+            )
+            if fb_to_edit:
+                with st.form("edit_firebase_form"):
+                    current_phone = fb_to_edit.get("phone", "")
+                    if current_phone == "Not Provided":
+                        current_phone = ""
+                    new_fb_phone = st.text_input("Mobile Phone Number (e.g. +917276123098)", value=current_phone)
+                    new_fb_email = st.text_input("Email Address", value=fb_to_edit.get("email", ""))
+                    submit_fb = st.form_submit_button("Update Firebase User")
+                    if submit_fb:
+                        success = st.session_state["alert_manager"].update_firebase_user(
+                            fb_to_edit["id"],
+                            phone=new_fb_phone,
+                            email=new_fb_email
+                        )
+                        if success:
+                            st.success(f"Mobile user {new_fb_email} updated successfully!")
+                            st.rerun()
+                        else:
+                            st.error("Failed to update Firebase user.")
     else:
         st.info("No mobile app users found.")
 

@@ -45,6 +45,7 @@ import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 import os
+import re
 import requests
 
 try:
@@ -78,7 +79,26 @@ class AlertManager:
             except Exception as e:
                 print(f"Firebase initialization failed: {e}")
 
+    def _sync_twilio_config(self):
+        try:
+            import config
+            global TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER, TWILIO_TO_NUMBER, FAST2SMS_API_KEY
+            if hasattr(config, "TWILIO_ACCOUNT_SID"):
+                TWILIO_ACCOUNT_SID = config.TWILIO_ACCOUNT_SID
+                TWILIO_AUTH_TOKEN = config.TWILIO_AUTH_TOKEN
+                TWILIO_FROM_NUMBER = config.TWILIO_FROM_NUMBER
+                TWILIO_TO_NUMBER = config.TWILIO_TO_NUMBER
+            if hasattr(config, "FAST2SMS_API_KEY"):
+                FAST2SMS_API_KEY = config.FAST2SMS_API_KEY
+            if all([TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN]):
+                if self.client is None or getattr(self.client, "username", None) != TWILIO_ACCOUNT_SID:
+                    if Client is not None:
+                        self.client = Client(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
+        except Exception:
+            pass
+
     def _has_twilio_credentials(self) -> bool:
+        self._sync_twilio_config()
         return all([TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER, TWILIO_TO_NUMBER])
 
     def _build_twiml(self, animal_name: str, camera_id: str, distance_km: float) -> str:
@@ -96,6 +116,7 @@ class AlertManager:
         LOW risk returns a dashboard notification message.
         HIGH risk triggers a Twilio voice call and email to all registered users.
         """
+        self._sync_twilio_config()
         if users is None:
             users = []
             
@@ -104,7 +125,11 @@ class AlertManager:
             f"[{risk_level}] Animal detected: {animal_name} near {camera_id}."
         )
 
-        # Removed early exit for LOW risk so SMS can be sent
+        if risk_level == "LOW":
+            return {
+                "status": "logged",
+                "message": alert_message,
+            }
 
         twilio_statuses = []
         email_statuses = []
@@ -136,38 +161,35 @@ class AlertManager:
                         
                     dist_str = f"{dist:.2f} km" if dist >= 1 else f"{dist * 1000:.0f} meters"
                         
-                    # Only send proximity alerts if user is within the risk threshold distance
-                    threshold = RISK_DISTANCE_THRESHOLD_BY_ANIMAL.get(animal_name.lower(), RISK_DISTANCE_THRESHOLD_KM)
-                    if True: # dist <= threshold:  # Bypassed so ALL users receive the alert for testing
-                        # Real-time Firestore notification for in-app listener
-                        conf_str = f" ({int(confidence * 100)}% Conf)" if confidence is not None else ""
-                        animal_text = f"dangerous animal {animal_name}" if detect_only_dangerous else f"animal {animal_name}"
-                        try:
-                            self.db.collection("users").document(doc.id).collection("notifications").add({
-                                "title": f"⚠️ {animal_name.capitalize()}{conf_str} Detected Nearby!",
-                                "body": f"A {animal_text} was detected near {camera_id}{conf_str}. Please be careful.",
-                                "timestamp": firestore.SERVER_TIMESTAMP,
-                                "read": False,
-                                "risk_level": risk_level
-                            })
-                            print(f"Firestore notification added for {user_data.get('email', doc.id)}")
-                        except Exception as e:
-                            print(f"Failed to add firestore notification: {e}")
+                    # Real-time Firestore notification for in-app listener
+                    conf_str = f" ({int(confidence * 100)}% Conf)" if confidence is not None else ""
+                    animal_text = f"dangerous animal {animal_name}" if detect_only_dangerous else f"animal {animal_name}"
+                    try:
+                        self.db.collection("users").document(doc.id).collection("notifications").add({
+                            "title": f"⚠️ {animal_name.capitalize()}{conf_str} Detected Nearby!",
+                            "body": f"A {animal_text} was detected near {camera_id}{conf_str}. Please be careful.",
+                            "timestamp": firestore.SERVER_TIMESTAMP,
+                            "read": False,
+                            "risk_level": risk_level
+                        })
+                        print(f"Firestore notification added for {user_data.get('email', doc.id)}")
+                    except Exception as e:
+                        print(f"Failed to add firestore notification: {e}")
 
-                        # Push Notification
-                        if fcm_token:
-                            try:
-                                message = messaging.Message(
-                                    notification=messaging.Notification(
-                                        title=f"⚠️ {animal_name.capitalize()}{conf_str} Detected Nearby!",
-                                        body=f"A {animal_text} was detected near {camera_id}{conf_str}. Please be careful.",
-                                    ),
-                                    token=fcm_token,
-                                )
-                                messaging.send(message)
-                                fcm_statuses.append(f"{user_data.get('email', 'User')}: sent")
-                            except Exception as e:
-                                print(f"Failed to send FCM: {e}")
+                    # Push Notification
+                    if fcm_token:
+                        try:
+                            message = messaging.Message(
+                                notification=messaging.Notification(
+                                    title=f"⚠️ {animal_name.capitalize()}{conf_str} Detected Nearby!",
+                                    body=f"A {animal_text} was detected near {camera_id}{conf_str}. Please be careful.",
+                                ),
+                                token=fcm_token,
+                            )
+                            messaging.send(message)
+                            fcm_statuses.append(f"{user_data.get('email', 'User')}: sent")
+                        except Exception as e:
+                            print(f"Failed to send FCM: {e}")
             except Exception as e:
                 print(f"Failed to send proximity push notifications: {e}")
 
@@ -187,37 +209,83 @@ class AlertManager:
             phone = user.get("phone")
             email = user.get("email")
 
-            # Phone Alert (via Fast2SMS)
+            # Phone Alert (Fast2SMS & Twilio)
             if phone:
-                if not FAST2SMS_API_KEY or FAST2SMS_API_KEY == "YOUR_FAST2SMS_API_KEY_HERE":
-                    twilio_statuses.append(f"{user['username']}: disabled (no Fast2SMS key)")
-                else:
+                sms_sent = False
+                digits = re.sub(r"\D", "", phone)
+                clean_phone = digits[-10:] if len(digits) >= 10 else digits
+
+                # 1. Fast2SMS for Indian phone numbers (Real custom warning SMS)
+                if FAST2SMS_API_KEY and FAST2SMS_API_KEY != "YOUR_FAST2SMS_API_KEY_HERE" and len(clean_phone) == 10:
                     try:
                         url = "https://www.fast2sms.com/dev/bulkV2"
                         animal_text = f"dangerous animal {animal_name}" if detect_only_dangerous else f"animal {animal_name}"
-                        if risk_level == "HIGH":
-                            message = f"URGENT: High-risk {animal_text} detected {distance_km:.1f}km away near {camera_id}! Stay safe."
-                        else:
-                            message = f"Notice: A {animal_text} was detected {distance_km:.1f}km away near {camera_id}."
+                        message = f"URGENT: High-risk {animal_text} detected {distance_km:.1f}km away near {camera_id}! Stay safe."
                         payload = {
                             "message": message,
                             "language": "english",
                             "route": "q",
-                            "numbers": phone.replace("+91", "").replace("+", "").strip(),
+                            "numbers": clean_phone,
                         }
                         headers = {
                             "authorization": FAST2SMS_API_KEY
                         }
                         response = requests.post(url, data=payload, headers=headers)
                         result = response.json()
-                        if result.get("return") == True:
-                            twilio_statuses.append(f"{user['username']}: SMS sent")
+                        if result.get("return") is True:
+                            twilio_statuses.append(f"{user.get('username', 'user')}: Fast2SMS sent")
+                            sms_sent = True
                         else:
                             print(f"Fast2SMS error for {phone}: {result}")
-                            twilio_statuses.append(f"{user['username']}: SMS error")
+                            if result.get("status_code") == 999:
+                                twilio_statuses.append(f"{user.get('username', 'user')}: Fast2SMS needs ₹100 recharge")
+                            else:
+                                twilio_statuses.append(f"{user.get('username', 'user')}: Fast2SMS error")
                     except Exception as exc:
                         print(f"Fast2SMS exception for {phone}: {exc}")
-                        twilio_statuses.append(f"{user['username']}: error")
+                        twilio_statuses.append(f"{user.get('username', 'user')}: Fast2SMS error")
+
+                # 2. Twilio (Voice Call & Fallback SMS)
+                if self._has_twilio_credentials() and self.client:
+                    try:
+                        twiml = self._build_twiml(animal_name, camera_id, distance_km)
+                        call = self.client.calls.create(
+                            twiml=twiml,
+                            from_=TWILIO_FROM_NUMBER,
+                            to=phone,
+                        )
+                        twilio_statuses.append(f"{user.get('username', 'user')}: sent ({call.sid})")
+                    except Exception as exc:
+                        print(f"Twilio call error for {phone}: {exc}")
+
+                    if not sms_sent:
+                        try:
+                            animal_text = f"dangerous animal {animal_name}" if detect_only_dangerous else f"animal {animal_name}"
+                            sms_body = f"URGENT: High-risk {animal_text} detected {distance_km:.1f}km away near {camera_id}! Stay safe."
+                            try:
+                                msg = self.client.messages.create(
+                                    body=sms_body,
+                                    from_=TWILIO_FROM_NUMBER,
+                                    to=phone,
+                                )
+                                twilio_statuses.append(f"{user.get('username', 'user')}: Twilio SMS sent ({msg.sid})")
+                                sms_sent = True
+                            except Exception as sms_err:
+                                if "predefined SMS templates" in str(sms_err) or "trial" in str(sms_err).lower():
+                                    msg = self.client.messages.create(
+                                        body="sms_appointment_reminders",
+                                        from_=TWILIO_FROM_NUMBER,
+                                        to=phone,
+                                    )
+                                    twilio_statuses.append(f"{user.get('username', 'user')}: Twilio trial template sent")
+                                    sms_sent = True
+                                else:
+                                    raise sms_err
+                        except Exception as exc:
+                            print(f"Twilio SMS error for {phone}: {exc}")
+
+                if not sms_sent and not self._has_twilio_credentials() and (not FAST2SMS_API_KEY or FAST2SMS_API_KEY == "YOUR_FAST2SMS_API_KEY_HERE"):
+                    twilio_statuses.append(f"{user.get('username', 'user')}: disabled")
             
             # Email Alert
             if email:
@@ -225,43 +293,86 @@ class AlertManager:
                     email_status = self._send_email(smtp_server, animal_name, camera_id, distance_km, email, detect_only_dangerous)
                 else:
                     email_status = "disabled (connection failed)"
-                email_statuses.append(f"{user['username']}: {email_status}")
+                email_statuses.append(f"{user.get('username', 'user')}: {email_status}")
 
-        # If no users, we might fall back to the config ones (optional, let's keep simple)
+        # If no database users, fallback to config recipient
         if not users:
-            # Fallback to the hardcoded config values if no database users exist
-            pass # Keep it simple, if no users, no alerts sent. Or we could fallback.
-            # I will fallback for backwards compatibility
             if TWILIO_TO_NUMBER:
-                if not FAST2SMS_API_KEY or FAST2SMS_API_KEY == "YOUR_FAST2SMS_API_KEY_HERE":
-                    twilio_statuses.append("fallback: disabled (no Fast2SMS key)")
-                else:
+                sms_sent = False
+                digits = re.sub(r"\D", "", TWILIO_TO_NUMBER)
+                clean_phone = digits[-10:] if len(digits) >= 10 else digits
+
+                # 1. Fast2SMS for Indian phone numbers (Real custom warning SMS)
+                if FAST2SMS_API_KEY and FAST2SMS_API_KEY != "YOUR_FAST2SMS_API_KEY_HERE" and len(clean_phone) == 10:
                     try:
                         url = "https://www.fast2sms.com/dev/bulkV2"
                         animal_text = f"dangerous animal {animal_name}" if detect_only_dangerous else f"animal {animal_name}"
-                        if risk_level == "HIGH":
-                            message = f"URGENT: High-risk {animal_text} detected {distance_km:.1f}km away near {camera_id}! Stay safe."
-                        else:
-                            message = f"Notice: A {animal_text} was detected {distance_km:.1f}km away near {camera_id}."
+                        message = f"URGENT: High-risk {animal_text} detected {distance_km:.1f}km away near {camera_id}! Stay safe."
                         payload = {
                             "message": message,
                             "language": "english",
                             "route": "q",
-                            "numbers": TWILIO_TO_NUMBER.replace("+91", "").replace("+", "").strip(),
+                            "numbers": clean_phone,
                         }
                         headers = {
                             "authorization": FAST2SMS_API_KEY
                         }
                         response = requests.post(url, data=payload, headers=headers)
                         result = response.json()
-                        if result.get("return") == True:
-                            twilio_statuses.append(f"fallback: SMS sent")
+                        if result.get("return") is True:
+                            twilio_statuses.append("fallback: Fast2SMS sent")
+                            sms_sent = True
                         else:
                             print(f"Fast2SMS error for fallback: {result}")
-                            twilio_statuses.append("fallback: SMS error")
+                            if result.get("status_code") == 999:
+                                twilio_statuses.append("fallback: Fast2SMS needs ₹100 recharge")
+                            else:
+                                twilio_statuses.append("fallback: Fast2SMS error")
                     except Exception as exc:
                         print(f"Fast2SMS exception for fallback: {exc}")
-                        twilio_statuses.append("fallback: error")
+                        twilio_statuses.append("fallback: Fast2SMS error")
+
+                # 2. Twilio (Voice Call & Fallback SMS)
+                if self._has_twilio_credentials() and self.client:
+                    try:
+                        twiml = self._build_twiml(animal_name, camera_id, distance_km)
+                        call = self.client.calls.create(
+                            twiml=twiml,
+                            from_=TWILIO_FROM_NUMBER,
+                            to=TWILIO_TO_NUMBER,
+                        )
+                        twilio_statuses.append(f"fallback: sent ({call.sid})")
+                    except Exception as exc:
+                        print(f"Twilio call error for fallback: {exc}")
+
+                    if not sms_sent:
+                        try:
+                            animal_text = f"dangerous animal {animal_name}" if detect_only_dangerous else f"animal {animal_name}"
+                            sms_body = f"URGENT: High-risk {animal_text} detected {distance_km:.1f}km away near {camera_id}! Stay safe."
+                            try:
+                                msg = self.client.messages.create(
+                                    body=sms_body,
+                                    from_=TWILIO_FROM_NUMBER,
+                                    to=TWILIO_TO_NUMBER,
+                                )
+                                twilio_statuses.append(f"fallback: Twilio SMS sent ({msg.sid})")
+                                sms_sent = True
+                            except Exception as sms_err:
+                                if "predefined SMS templates" in str(sms_err) or "trial" in str(sms_err).lower():
+                                    msg = self.client.messages.create(
+                                        body="sms_appointment_reminders",
+                                        from_=TWILIO_FROM_NUMBER,
+                                        to=TWILIO_TO_NUMBER,
+                                    )
+                                    twilio_statuses.append("fallback: Twilio trial template sent")
+                                    sms_sent = True
+                                else:
+                                    raise sms_err
+                        except Exception as exc:
+                            print(f"Twilio SMS error for fallback: {exc}")
+
+                if not sms_sent and not self._has_twilio_credentials() and (not FAST2SMS_API_KEY or FAST2SMS_API_KEY == "YOUR_FAST2SMS_API_KEY_HERE"):
+                    twilio_statuses.append("fallback: disabled")
             
             if RECEIVER_EMAIL:
                 if isinstance(RECEIVER_EMAIL, list):
@@ -284,6 +395,7 @@ class AlertManager:
         return {
             "status": "processed",
             "twilio_statuses": twilio_statuses,
+            "phone_statuses": twilio_statuses,
             "email_statuses": email_statuses,
             "fcm_statuses": fcm_statuses,
             "message": alert_message,
@@ -325,6 +437,7 @@ class AlertManager:
             for doc in docs:
                 data = doc.to_dict()
                 users.append({
+                    "id": doc.id,
                     "email": data.get("email", "Unknown"),
                     "phone": data.get("phone", "Not Provided"),
                     "latitude": data.get("latitude"),
@@ -335,3 +448,20 @@ class AlertManager:
         except Exception as e:
             print(f"Failed to fetch firebase users: {e}")
         return users
+
+    def update_firebase_user(self, doc_id: str, phone: str = None, email: str = None) -> bool:
+        """Update a mobile app user's document in Firestore."""
+        if not self.db or not doc_id:
+            return False
+        try:
+            update_data = {}
+            if phone is not None:
+                update_data["phone"] = phone
+            if email is not None:
+                update_data["email"] = email
+            if update_data:
+                self.db.collection("users").document(doc_id).update(update_data)
+                return True
+        except Exception as e:
+            print(f"Failed to update Firebase user {doc_id}: {e}")
+        return False
