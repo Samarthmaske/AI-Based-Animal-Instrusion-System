@@ -79,3 +79,39 @@ def test_extract_xyxy_from_nested_tensor_like():
     coords = detector._extract_xyxy(nested)
 
     assert coords.tolist() == [10, 10, 100, 100]
+
+
+def test_async_animal_detector():
+    import time
+    from src.detector import AsyncAnimalDetector
+
+    frame = np.zeros((320, 320, 3), dtype=np.uint8)
+    with patch("src.detector.YOLO") as mock_yolo:
+        model_mock = MagicMock()
+        model_mock.names = {0: "tiger"}
+        box_mock = MagicMock()
+        box_mock.cls = 0
+        box_mock.conf = 0.90
+        xyxy_pt = MagicMock()
+        xyxy_pt.cpu.return_value.numpy.return_value = np.array([20, 20, 120, 120])
+        box_mock.xyxy = [xyxy_pt]
+        res_mock = MagicMock()
+        res_mock.boxes = [box_mock]
+        model_mock.return_value = [res_mock]
+        mock_yolo.return_value = model_mock
+
+        detector = AnimalDetector(model_path="yolov8n.pt", cooldown_seconds=0)
+        async_det = AsyncAnimalDetector(detector)
+
+        try:
+            async_det.update_frame(frame, min_confidence=0.5)
+            # Give background worker brief moment to process
+            time.sleep(0.1)
+            annotated, alerts = async_det.render_and_get_alerts(frame)
+            assert isinstance(annotated, np.ndarray)
+            assert annotated.shape == frame.shape
+            assert len(alerts) >= 1
+            assert alerts[0][0] == "tiger"
+        finally:
+            async_det.stop()
+

@@ -102,3 +102,11 @@ def test_evaluate_risk_custom_domestic_label_low():
     result = evaluate_risk("dog_breed", 0.2)
     assert result["risk_level"] == "LOW"
     assert "Domestic animal" in result["reason"]
+
+
+def test_calculate_distance_haversine_fallback(monkeypatch):
+    import src.risk_engine as risk_engine
+    monkeypatch.setattr(risk_engine, "geodesic", None)
+    dist = risk_engine.calculate_distance((12.9715987, 77.5945660), (12.9900000, 77.5945660))
+    assert pytest.approx(dist, rel=0.05, abs=0.05) == 2.03
+

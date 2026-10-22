@@ -4,6 +4,10 @@ import time
 import tempfile
 from pathlib import Path
 
+# Silence harmless OpenCV FFmpeg TLS socket disconnect and reconnect messages
+os.environ["OPENCV_FFMPEG_LOGLEVEL"] = "-8"
+os.environ["OPENCV_LOG_LEVEL"] = "ERROR"
+
 # Silence harmless Windows asyncio ConnectionResetError (WinError 10054) on browser reload/disconnect
 if sys.platform == "win32":
     try:
@@ -19,6 +23,11 @@ if sys.platform == "win32":
         pass
 
 import cv2
+try:
+    cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)
+except Exception:
+    pass
+
 import streamlit as st
 
 import numpy as np
@@ -36,10 +45,12 @@ from src.database import (
     get_all_users,
     update_user,
 )
-from src.detector import AnimalDetector
+from src.detector import AnimalDetector, AsyncAnimalDetector
 from src.risk_engine import calculate_distance, evaluate_risk
 from src.train import train_yolov8
 from src.phone_stream import PhoneCameraManager, FastLiveCapture
+from src.video_player_overlay import draw_player_overlay, generate_standby_frame
+import threading
 
 
 def normalize_stream_url(raw_url: str) -> str:
@@ -71,6 +82,53 @@ def fetch_http_frame(url: str):
         return None
 
 
+def extract_youtube_stream_url(raw_url: str) -> str:
+    """Extract a direct playable stream URL (MP4 or HLS/m3u8) from YouTube for OpenCV."""
+    import yt_dlp
+
+    url = raw_url.strip()
+    if not url.startswith(("http://", "https://")):
+        url = f"https://www.youtube.com/watch?v={url}"
+
+    ydl_opts = {
+        "format": "best[ext=mp4]/bestvideo[ext=mp4]/best[protocol^=m3u8]/bestvideo/best",
+        "quiet": True,
+        "no_warnings": True,
+    }
+    info = None
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception:
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl_fallback:
+            info = ydl_fallback.extract_info(url, download=False)
+
+    if not info:
+        raise ValueError("Could not extract stream info from YouTube URL.")
+
+    # 1. Direct stream URL
+    if info.get("url"):
+        return info["url"]
+
+    # 2. Extract video stream from available formats
+    formats = info.get("formats", [])
+    valid_formats = [f for f in formats if f.get("vcodec") != "none" and f.get("url")]
+    if valid_formats:
+        def format_rank(f):
+            h = f.get("height") or 0
+            is_mp4 = 1 if f.get("ext") == "mp4" else 0
+            return (is_mp4, h)
+        valid_formats.sort(key=format_rank)
+        return valid_formats[-1]["url"]
+
+    # 3. Fallback to any available format with URL
+    for f in reversed(formats):
+        if f.get("url"):
+            return f["url"]
+
+    raise ValueError("No playable video stream found for this YouTube URL.")
+
+
 DEFAULT_ACTIVE_MODEL = "runs/detect/runs/tiger_detector/weights/best.pt, yolov8n.pt"
 
 
@@ -79,7 +137,131 @@ def load_animal_detector(model_path: str = DEFAULT_ACTIVE_MODEL):
     return AnimalDetector(model_path=model_path)
 
 
-st.set_page_config(page_title="Animal Intrusion Detection", layout="wide")
+st.set_page_config(page_title="AI Animal Intrusion Detection", layout="wide", page_icon="🐾")
+
+st.markdown("""
+<style>
+/* Modern Glassmorphic Dark UI Theme */
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+
+html, body, [class*="css"] {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+/* Big Center Start Surveillance Button */
+button[key="center_main_start_btn"],
+div.center-start-btn button {
+    background: linear-gradient(135deg, #10b981 0%, #059669 100%) !important;
+    color: #ffffff !important;
+    font-size: 19px !important;
+    font-weight: 800 !important;
+    padding: 14px 32px !important;
+    border-radius: 12px !important;
+    border: 1px solid #34d399 !important;
+    box-shadow: 0 6px 24px rgba(16, 185, 129, 0.45) !important;
+    letter-spacing: 0.6px;
+    text-transform: uppercase;
+    transition: all 0.25s ease-in-out !important;
+}
+
+button[key="center_main_start_btn"]:hover,
+div.center-start-btn button:hover {
+    transform: translateY(-2px) scale(1.02);
+    box-shadow: 0 10px 30px rgba(16, 185, 129, 0.65) !important;
+}
+
+/* Stop button */
+button[key="center_main_stop_btn"],
+div.center-stop-btn button {
+    background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%) !important;
+    color: #ffffff !important;
+    font-size: 19px !important;
+    font-weight: 800 !important;
+    padding: 14px 32px !important;
+    border-radius: 12px !important;
+    border: 1px solid #f87171 !important;
+    box-shadow: 0 6px 24px rgba(239, 68, 68, 0.45) !important;
+    letter-spacing: 0.6px;
+    transition: all 0.25s ease-in-out !important;
+}
+
+button[key="center_main_stop_btn"]:hover,
+div.center-stop-btn button:hover {
+    transform: translateY(-2px) scale(1.02);
+    box-shadow: 0 10px 30px rgba(239, 68, 68, 0.65) !important;
+}
+
+/* YouTube Style Video Card below player */
+.yt-player-card {
+    background: rgba(18, 24, 38, 0.85);
+    backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 14px;
+    padding: 18px 22px;
+    margin-top: 10px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.yt-title {
+    font-size: 18px;
+    font-weight: 700;
+    color: #f1f5f9;
+    margin-bottom: 6px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
+.yt-meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 14px;
+    color: #94a3b8;
+    font-size: 13px;
+    margin-top: 6px;
+}
+
+.yt-badge {
+    background: rgba(59, 130, 246, 0.15);
+    border: 1px solid rgba(59, 130, 246, 0.3);
+    color: #60a5fa;
+    padding: 3px 10px;
+    border-radius: 20px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+.yt-badge-live {
+    background: rgba(239, 68, 68, 0.15);
+    border: 1px solid rgba(239, 68, 68, 0.4);
+    color: #f87171;
+    padding: 3px 10px;
+    border-radius: 20px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.yt-badge-safe {
+    background: rgba(16, 185, 129, 0.15);
+    border: 1px solid rgba(16, 185, 129, 0.4);
+    color: #34d399;
+    padding: 3px 10px;
+    border-radius: 20px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+/* Metric Cards */
+div[data-testid="stMetric"] {
+    background: rgba(22, 28, 44, 0.75);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    padding: 12px 18px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+}
+</style>
+""", unsafe_allow_html=True)
 init_db()
 phone_mgr = PhoneCameraManager.get_instance(8088)
 
@@ -293,19 +475,13 @@ else:
         st.rerun()
 
 st.sidebar.markdown("---")
-st.sidebar.subheader("YOLOv8 Training")
-train_data_yaml = st.sidebar.text_input("Data YAML Path", value="data/data.yaml")
-train_epochs = st.sidebar.slider("Epochs", min_value=1, max_value=500, value=50)
-train_imgsz = st.sidebar.selectbox("Image Size", options=[320, 480, 640, 800, 1024], index=2)
-train_batch = st.sidebar.selectbox("Batch Size", options=[4, 8, 16, 32], index=2)
-start_training = st.sidebar.button("Start Training")
-training_output = st.sidebar.empty()
+st.sidebar.info("🎯 **Custom Model Training:** Switch to the **'Model Training & Custom Dataset'** tab in the main view for the complete training studio & step-by-step guide.")
 
 st.sidebar.markdown("---")
 debug_mode = st.sidebar.checkbox("Enable Debug Mode")
 detect_only_dangerous = st.sidebar.checkbox("Detect Only Dangerous Animals", value=False)
 min_confidence = st.sidebar.slider("Minimum Confidence Threshold", min_value=0.1, max_value=1.0, value=0.45, step=0.05)
-frame_skip = st.sidebar.select_slider("Frame Step (Processing Speed)", options=[1, 2, 3, 4], value=2, help="Process every Nth frame. Step 2 or 3 gives 2x-3x faster, smoother surveillance playback on CPU.")
+show_broadcast_hud = st.sidebar.checkbox("Overlay Broadcast Player HUD", value=False, help="Display YouTube-style player bars & icons over video. Keep unchecked for 100% clean video as it is.")
 
 st.sidebar.markdown("---")
 st.sidebar.markdown(
@@ -343,21 +519,86 @@ col1.metric("Total Detections", stats.get("total_detections", 0))
 col2.metric("High Risk Alerts", stats.get("high_risk_count", 0))
 col3.metric("Low Risk Alerts", stats.get("low_risk_count", 0))
 
-tabs = st.tabs(["Live Surveillance & Processing", "Detection History & Logs", "User Registration", "System Architecture & Info"])
+tabs = st.tabs([
+    "🎥 Live Surveillance & Processing",
+    "📜 Detection History & Logs",
+    "🎯 Model Training & Custom Dataset",
+    "👥 User Registration",
+    "ℹ️ System Architecture & Info",
+])
 
 with tabs[0]:
+    active_cam_label = "Mobile Live Video" if (source_type == "📱 Phone Camera (Wireless / Online)" and phone_method.startswith("🌐")) else selected_camera.get("name", "Camera")
+    
     st.subheader("Live Surveillance & Processing")
-    st.write("Process live streams or recorded video for animal intrusion detection.")
+    st.write("Real-time animal intrusion detection powered by YOLOv8 and AI risk scoring.")
 
     if st.session_state.get("last_alert_html"):
         st.markdown(st.session_state["last_alert_html"], unsafe_allow_html=True)
 
-    if st.session_state.get("video_process_allowed"):
+    is_surveillance_active = st.session_state.get("video_process_allowed", False)
+
+    # 1. CENTER SURVEILLANCE CONTROLS (Requirement 1)
+    if not is_surveillance_active:
+        # Centered Standby Video Player with YouTube-style Interface (Requirement 4)
+        standby_img = generate_standby_frame(
+            width=640,
+            height=360,
+            camera_name=active_cam_label,
+            source_type_label=source_type,
+        )
+        st.image(cv2.cvtColor(standby_img, cv2.COLOR_BGR2RGB), channels="RGB", width='stretch')
+
+        # Center Start Surveillance Action Button
+        st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
+        btn_col_l, btn_col_c, btn_col_r = st.columns([1, 2, 1])
+        with btn_col_c:
+            if st.button("▶ START SURVEILLANCE", key="center_main_start_btn", width="stretch"):
+                st.session_state["video_process_allowed"] = True
+                st.session_state["video_logged_animals"] = []
+                st.session_state["alert_cooldown_map"] = {}
+                st.rerun()
+
+        # YouTube Style Description & Information Card below player (Requirement 4)
+        st.markdown(
+            f"""
+            <div class="yt-player-card">
+                <div class="yt-title">
+                    <span>🎥 Surveillance Feed: {active_cam_label}</span>
+                    <span class="yt-badge">STANDBY • READY TO MONITOR</span>
+                    <span class="yt-badge-safe">🛡️ ZONE SECURE</span>
+                </div>
+                <div class="yt-meta-row">
+                    <span>📍 <b>Camera GPS:</b> {camera_coords[0]:.6f}, {camera_coords[1]:.6f}</span>
+                    <span>•</span>
+                    <span>🎯 <b>Active Model:</b> {selected_preset.split('(')[0].strip()}</span>
+                    <span>•</span>
+                    <span>⚡ <b>Pacing:</b> Smooth 30 FPS Stream</span>
+                    <span>•</span>
+                    <span>🏡 <b>Protected Farm Zone:</b> {user_coords[0]:.4f}, {user_coords[1]:.4f}</span>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
+        if current_source_id is None:
+            st.info("💡 Select a video source in the sidebar or upload a clip, then click **'START SURVEILLANCE'** above.")
+
+    else:
+        # Stop Button Centered at top of active feed
+        btn_col_l, btn_col_c, btn_col_r = st.columns([1, 2, 1])
+        with btn_col_c:
+            if st.button("🛑 STOP SURVEILLANCE", key="center_main_stop_btn", width="stretch"):
+                st.session_state["video_process_allowed"] = False
+                st.rerun()
+
         video_source_path = None
         temp_path = None
         is_phone_browser = False
         capture = None
         debug_display = st.empty()
+
         try:
             if source_type == "Upload Video" and video_file is not None:
                 if (
@@ -374,11 +615,7 @@ with tabs[0]:
                 video_source_path = st.session_state["cached_temp_video_path"]
             elif source_type == "YouTube Stream" and youtube_url:
                 with st.spinner("Extracting YouTube stream..."):
-                    import yt_dlp
-                    ydl_opts = {'format': 'bestvideo/best', 'quiet': True, 'no_warnings': True}
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        info_dict = ydl.extract_info(youtube_url, download=False)
-                        video_source_path = info_dict.get('url', None)
+                    video_source_path = extract_youtube_stream_url(youtube_url)
             elif source_type == "Webcam / IP Camera" and camera_stream:
                 if camera_stream.isdigit():
                     video_source_path = int(camera_stream)
@@ -390,12 +627,9 @@ with tabs[0]:
                 else:
                     video_source_path = phone_stream_url
 
-            is_snapshot_stream = False
-            snapshot_url = None
-
             if not is_phone_browser:
                 if video_source_path is None or str(video_source_path).strip() == "":
-                    st.warning("Please provide a valid video source.")
+                    st.warning("Please provide a valid video source in the sidebar.")
                     st.session_state["video_process_allowed"] = False
                     st.stop()
 
@@ -406,181 +640,246 @@ with tabs[0]:
                     if source_type == "Upload Video":
                         capture = cv2.VideoCapture(video_source_path)
                     else:
-                        # Use threaded, bufferless fast capture for live streams (IP Webcam, RTSP, DroidCam)
                         capture = FastLiveCapture(video_source_path, max_width=640)
 
                 if not capture.isOpened():
                     st.error(
                         f"❌ **Could not connect to camera/stream at:** `{video_source_path}`\n\n"
-                        "**Troubleshooting Checklist:**\n"
-                        "1. **Check IP Webcam on phone:** Is the server started? (Scroll down and tap **'Start server'** at bottom of the app).\n"
-                        "2. **Check Wi-Fi Network:** Both your phone and laptop/PC must be connected to the **same Wi-Fi or phone mobile hotspot**.\n"
-                        "3. **Check Stream URL:** IP Webcam usually streams at `http://<phone_ip>:8080/video`. (e.g. `http://192.168.1.100:8080/video`).\n"
-                        "4. **Zero-App Alternative:** You can also switch to **`🌐 Instant Phone Browser (Zero Apps!)`** in the sidebar to stream directly from Chrome/Safari without any app!"
+                        "Check your stream URL and network connection."
                     )
                     st.session_state["video_process_allowed"] = False
                     st.stop()
 
+            # Target Framerate & Pacing Configuration
+            if source_type == "Upload Video" and capture:
+                video_fps = capture.get(cv2.CAP_PROP_FPS) or 25.0
+                if video_fps <= 0 or video_fps > 60:
+                    video_fps = 25.0
+            else:
+                video_fps = 30.0
+
+            target_frame_dt = 1.0 / max(10.0, min(60.0, video_fps))
+
             frame_display = st.empty()
             status_display = st.empty()
-            active_cam_label = "Mobile Live Video" if is_phone_browser else selected_camera.get("name", "Camera")
-            status_display.info(f"🎥 Surveillance active ({source_type}) | 📍 Camera GPS: {camera_coords[0]:.6f}, {camera_coords[1]:.6f} ({active_cam_label})")
-            progress_bar = st.progress(0)
+            player_meta_display = st.empty()
+            debug_display = st.empty()
+            progress_bar = st.progress(0) if (source_type == "Upload Video" and capture) else None
             frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0) if (capture and source_type == "Upload Video") else 0
             frame_index = 0
             st.session_state["alert_cooldown_map"] = st.session_state.get("alert_cooldown_map", {})
 
             phone_mgr = PhoneCameraManager.get_instance(8088) if is_phone_browser else None
-            last_annotated_frame = None
-            last_detections = []
+            highest_risk_state = "LOW"
+            last_meta_render_time = 0.0
+            last_threat_state = None
 
-            while (is_phone_browser or (capture and capture.isOpened())):
-                if not st.session_state.get("video_process_allowed"):
-                    break
+            # Render initial metadata card once
+            player_meta_display.markdown(
+                f"""
+                <div class="yt-player-card">
+                    <div class="yt-title">
+                        <span>🎥 {active_cam_label}</span>
+                        <span class="{'yt-badge-live' if source_type != 'Upload Video' else 'yt-badge'}">
+                            {'● LIVE BROADCAST' if source_type != 'Upload Video' else 'RECORDED SURVEILLANCE'}
+                        </span>
+                        <span class="yt-badge-safe">🛡️ PERIMETER SECURE</span>
+                    </div>
+                    <div class="yt-meta-row">
+                        <span>📍 <b>Camera GPS:</b> {camera_coords[0]:.6f}, {camera_coords[1]:.6f}</span>
+                        <span>•</span>
+                        <span>🎯 <b>Active Model:</b> {selected_preset.split('(')[0].strip()}</span>
+                        <span>•</span>
+                        <span>⚡ <b>Pacing:</b> {int(video_fps)} FPS</span>
+                        <span>•</span>
+                        <span>🏡 <b>Protected Farm Zone:</b> {user_coords[0]:.4f}, {user_coords[1]:.4f}</span>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True
+            )
 
-                if is_phone_browser:
-                    frame = phone_mgr.get_latest_frame()
-                    if frame is None:
-                        status_display.warning(f"⏳ Waiting for phone camera stream... Open [{phone_mgr.get_browser_stream_url()}]({phone_mgr.get_browser_stream_url()}) on your phone and tap 'Start Camera'.")
-                        time.sleep(0.2)
-                        continue
-                    success = True
-                    # Real-time update from phone's live GPS if transmitting
-                    live_phone_loc = phone_mgr.get_phone_location()
-                    if live_phone_loc:
-                        camera_coords = live_phone_loc
-                else:
-                    if source_type == "Upload Video" and frame_skip > 1:
-                        for _ in range(frame_skip - 1):
-                            capture.grab()
-                            frame_index += 1
+            # Asynchronous detector decouples YOLO inference so video streams at full 25-30 FPS!
+            async_detector = AsyncAnimalDetector(st.session_state["animal_detector"])
 
-                    success, frame = capture.read()
-                    if not success:
-                        if source_type != "Upload Video":
-                            time.sleep(0.02)
-                            continue
+            try:
+                while (is_phone_browser or (capture and capture.isOpened())):
+                    frame_start_time = time.time()
+
+                    if not st.session_state.get("video_process_allowed"):
                         break
 
-                # Optimize frame resolution for high-speed CPU inference (max 640px width)
-                if frame is not None and frame.shape[1] > 640:
-                    h = int(frame.shape[0] * (640 / frame.shape[1]))
-                    frame = cv2.resize(frame, (640, h), interpolation=cv2.INTER_LINEAR)
+                    if is_phone_browser:
+                        frame = phone_mgr.get_latest_frame()
+                        if frame is None:
+                            status_display.warning(f"⏳ Waiting for phone camera stream... Open [{phone_mgr.get_browser_stream_url()}]({phone_mgr.get_browser_stream_url()}) on phone & tap 'Start Camera'.")
+                            time.sleep(0.1)
+                            continue
+                        live_phone_loc = phone_mgr.get_phone_location()
+                        if live_phone_loc:
+                            camera_coords = live_phone_loc
+                    else:
+                        success, frame = capture.read()
+                        if not success:
+                            if source_type != "Upload Video":
+                                time.sleep(0.02)
+                                continue
+                            break
 
-                # Process AI detections using frame_skip cadence for smooth high-speed streaming
-                should_run_detection = (frame_index % frame_skip == 0)
-                if should_run_detection:
-                    annotated_frame, detections = st.session_state["animal_detector"].process_video_frame(
-                        frame, detect_only_dangerous=detect_only_dangerous, min_confidence=float(min_confidence)
+                    # Keep frame resolution balanced for ultra-smooth video streaming
+                    if frame is not None and frame.shape[1] > 640:
+                        h = int(frame.shape[0] * (640 / frame.shape[1]))
+                        frame = cv2.resize(frame, (640, h), interpolation=cv2.INTER_LINEAR)
+
+                    # Send latest frame to background YOLO detector (non-blocking!)
+                    async_detector.update_frame(
+                        frame,
+                        detect_only_dangerous=detect_only_dangerous,
+                        min_confidence=float(min_confidence)
                     )
-                    last_annotated_frame = annotated_frame
-                    last_detections = detections
-                else:
-                    detections = last_detections
-                    annotated_frame = frame if last_annotated_frame is None else last_annotated_frame
-                debug_messages = []
-                if detections:
-                    risk_messages = []
-                    highest_risk = "LOW"
-                    for animal_name, confidence in detections:
-                        # Strictly enforce minimum confidence threshold
-                        if confidence < min_confidence:
-                            continue
 
-                        if animal_name in st.session_state["video_logged_animals"]:
-                            continue
+                    # Draw model bounding boxes cleanly on top of the original video (clean video as it is!)
+                    annotated_frame, new_detections = async_detector.render_and_get_alerts(frame)
 
-                        distance_km = calculate_distance(camera_coords, user_coords)
-                        risk = evaluate_risk(animal_name, distance_km)
+                    # Optional: Draw broadcast overlay only if explicitly checked in sidebar
+                    if show_broadcast_hud:
+                        overlay_status_pill = "Surveillance Active"
+                        if async_detector.active_boxes:
+                            overlay_status_pill = f"DETECTED: {async_detector.active_boxes[0][1].upper()}"
+                        annotated_frame = draw_player_overlay(
+                            annotated_frame,
+                            current_frame=frame_index,
+                            total_frames=frame_count,
+                            fps=video_fps,
+                            is_live=(source_type != "Upload Video"),
+                            camera_name=active_cam_label,
+                            show_center_play=False,
+                            is_paused=False,
+                            status_label=overlay_status_pill,
+                        )
 
-                        if debug_mode:
-                            debug_messages.append(
-                                {
-                                    "animal": animal_name,
-                                    "distance_km": distance_km,
-                                    "risk": risk,
-                                }
+                    # Stream clean video frame smoothly
+                    frame_display.image(cv2.cvtColor(annotated_frame, cv2.COLOR_BGR2RGB), channels="RGB", width='stretch')
+
+                    # Process alert triggers and risk evaluation
+                    if new_detections:
+                        risk_messages = []
+                        highest_risk = "LOW"
+                        for animal_name, confidence in new_detections:
+                            if confidence < min_confidence:
+                                continue
+
+                            if animal_name in st.session_state["video_logged_animals"]:
+                                continue
+
+                            distance_km = calculate_distance(camera_coords, user_coords)
+                            risk = evaluate_risk(animal_name, distance_km)
+
+                            if debug_mode:
+                                debug_display.write([{"animal": animal_name, "distance_km": distance_km, "risk": risk}])
+
+                            log_detection(
+                                animal_name=animal_name,
+                                confidence=confidence,
+                                risk_level=risk["risk_level"],
+                                camera_id=selected_camera["id"],
+                                camera_loc=f"{camera_coords[0]:.6f}, {camera_coords[1]:.6f}",
+                                distance_km=distance_km,
+                            )
+                            st.session_state["video_logged_animals"].append(animal_name)
+
+                            now = time.time()
+                            last_alert_time = st.session_state["alert_cooldown_map"].get(animal_name, 0)
+                            alert_allowed = now - last_alert_time >= 60.0
+
+                            if risk["risk_level"] == "HIGH":
+                                highest_risk = "HIGH"
+
+                            if alert_allowed:
+                                if debug_mode:
+                                    alert_result = {"status": "skipped", "message": "DEBUG: Alert Skipped"}
+                                else:
+                                    users = get_all_users()
+                                    firebase_users = st.session_state["alert_manager"].get_firebase_users()
+                                    existing_emails = {u.get("email") for u in users if u.get("email")}
+                                    combined_users = users.copy()
+                                    for fb_u in firebase_users:
+                                        if fb_u.get("email") not in existing_emails and fb_u.get("email") != "Unknown":
+                                            combined_users.append({
+                                                "username": fb_u.get("email").split("@")[0],
+                                                "email": fb_u.get("email"),
+                                                "phone": fb_u.get("phone") if fb_u.get("phone") != "Not Provided" else None,
+                                            })
+                                    st.session_state["alert_manager"].send_alert_async(
+                                        risk_level=risk["risk_level"],
+                                        animal_name=animal_name,
+                                        distance_km=distance_km,
+                                        camera_id=selected_camera["id"],
+                                        users=combined_users,
+                                        detect_only_dangerous=detect_only_dangerous,
+                                        confidence=confidence
+                                    )
+                                st.session_state["alert_cooldown_map"][animal_name] = now
+
+                            risk_messages.append(
+                                f"{animal_name.title()} ({confidence:.2f}) - {risk['risk_level']} - {risk['reason']}"
                             )
 
-                        log_detection(
-                            animal_name=animal_name,
-                            confidence=confidence,
-                            risk_level=risk["risk_level"],
-                            camera_id=selected_camera["id"],
-                            camera_loc=f"{camera_coords[0]:.6f}, {camera_coords[1]:.6f}",
-                            distance_km=distance_km,
+                        highest_risk_state = highest_risk
+                        banner_color = "#3b1818" if highest_risk == "HIGH" else "#143322"
+                        border_color = "#ef4444" if highest_risk == "HIGH" else "#10b981"
+                        banner_html = (
+                            f"<div style='padding:12px 18px; background-color:{banner_color}; border: 1px solid {border_color}; border-radius:10px; margin-bottom: 12px; color: #fff;'>"
+                            f"<strong>🚨 CURRENT THREAT STATUS:</strong> {highest_risk} RISK <br> {'<br>'.join(risk_messages)}"
+                            f"</div>"
                         )
-                        st.session_state["video_logged_animals"].append(animal_name)
+                        status_display.markdown(banner_html, unsafe_allow_html=True)
+                        st.session_state["last_alert_html"] = banner_html
 
-                        now = time.time()
-                        last_alert_time = st.session_state["alert_cooldown_map"].get(animal_name, 0)
-                        alert_allowed = now - last_alert_time >= 60.0
-
-                        if risk["risk_level"] == "HIGH":
-                            highest_risk = "HIGH"
-
-                        should_alert = True
-                        if should_alert and alert_allowed:
-                            if debug_mode:
-                                st.success("DEBUG: Alert Skipped")
-                                alert_result = {"status": "skipped", "message": "DEBUG: Alert Skipped"}
-                                st.write(alert_result)
-                            else:
-                                users = get_all_users()
-                                firebase_users = st.session_state["alert_manager"].get_firebase_users()
-                                existing_emails = {u.get("email") for u in users if u.get("email")}
-                                combined_users = users.copy()
-                                for fb_u in firebase_users:
-                                    if fb_u.get("email") not in existing_emails and fb_u.get("email") != "Unknown":
-                                        combined_users.append({
-                                            "username": fb_u.get("email").split("@")[0],
-                                            "email": fb_u.get("email"),
-                                            "phone": fb_u.get("phone") if fb_u.get("phone") != "Not Provided" else None,
-                                        })
-                                alert_result = st.session_state["alert_manager"].send_alert(
-                                    risk_level=risk["risk_level"],
-                                    animal_name=animal_name,
-                                    distance_km=distance_km,
-                                    camera_id=selected_camera["id"],
-                                    users=combined_users,
-                                    detect_only_dangerous=detect_only_dangerous,
-                                    confidence=confidence
-                                )
-                            st.session_state["alert_cooldown_map"][animal_name] = now
-                        elif should_alert:
-                            alert_result = {"status": "suppressed", "message": "Alert suppressed by cooldown."}
-                        else:
-                            alert_result = {"status": "logged", "message": "Low risk logged."}
-
-                        risk_messages.append(
-                            f"{animal_name.title()} ({confidence:.2f}) - {risk['risk_level']} - {risk['reason']}"
+                    # Only update metadata card when threat state changes or periodically (1.5s) to avoid UI congestion
+                    now_t = time.time()
+                    if (highest_risk_state != last_threat_state) or (now_t - last_meta_render_time >= 1.5):
+                        last_threat_state = highest_risk_state
+                        last_meta_render_time = now_t
+                        player_meta_display.markdown(
+                            f"""
+                            <div class="yt-player-card">
+                                <div class="yt-title">
+                                    <span>🎥 {active_cam_label}</span>
+                                    <span class="{'yt-badge-live' if source_type != 'Upload Video' else 'yt-badge'}">
+                                        {'● LIVE BROADCAST' if source_type != 'Upload Video' else 'RECORDED SURVEILLANCE'}
+                                    </span>
+                                    <span class="{'yt-badge-safe' if highest_risk_state != 'HIGH' else 'yt-badge-live'}">
+                                        {f'🚨 {highest_risk_state} RISK DETECTED' if highest_risk_state == 'HIGH' else '🛡️ PERIMETER SECURE'}
+                                    </span>
+                                </div>
+                                <div class="yt-meta-row">
+                                    <span>📍 <b>Camera GPS:</b> {camera_coords[0]:.6f}, {camera_coords[1]:.6f}</span>
+                                    <span>•</span>
+                                    <span>🎯 <b>Active Model:</b> {selected_preset.split('(')[0].strip()}</span>
+                                    <span>•</span>
+                                    <span>⚡ <b>Pacing:</b> {int(video_fps)} FPS</span>
+                                    <span>•</span>
+                                    <span>🏡 <b>Protected Farm Zone:</b> {user_coords[0]:.4f}, {user_coords[1]:.4f}</span>
+                                </div>
+                            </div>
+                            """,
+                            unsafe_allow_html=True
                         )
-                        if alert_result.get("twilio_statuses"):
-                            risk_messages.append(f"Phone Alert: {', '.join(alert_result['twilio_statuses'])}")
-                        elif alert_result.get("status") not in {"sent", "logged"}:
-                            risk_messages.append(f"Alert status: {alert_result.get('status')}")
 
-                    banner_color = "#ffcccc" if highest_risk == "HIGH" else "#ccffcc"
-                    banner_html = (
-                        f"<div style='padding:14px; background-color:{banner_color}; border-radius:8px; margin-bottom: 15px;'>"
-                        f"<strong>Current Frame Risk:</strong> {highest_risk} <br> {'<br>'.join(risk_messages)}"
-                        f"</div>"
-                    )
-                    status_display.markdown(banner_html, unsafe_allow_html=True)
-                    st.session_state["last_alert_html"] = banner_html
-                else:
-                    status_display.info("No animal detections in the current frame.")
-                    st.session_state["last_alert_html"] = ""
+                    frame_index += 1
+                    if progress_bar and frame_count > 0:
+                        if frame_index % 10 == 0:
+                            progress_bar.progress(min(frame_index / frame_count, 1.0))
 
-                if debug_mode and debug_messages:
-                    debug_display.write(debug_messages)
-                else:
-                    debug_display.empty()
+                    # Accurate real-time video playback pacing
+                    elapsed = time.time() - frame_start_time
+                    sleep_delay = target_frame_dt - elapsed
+                    if sleep_delay > 0.002:
+                        time.sleep(sleep_delay)
 
-                frame_display.image(cv2.cvtColor(annotated_frame, cv2.COLOR_BGR2RGB), channels="RGB", width='stretch')
-                frame_index += 1
-                if frame_count > 0:
-                    progress_bar.progress(min(frame_index / frame_count, 1.0))
+            finally:
+                async_detector.stop()
 
             if capture is not None:
                 capture.release()
@@ -588,6 +887,7 @@ with tabs[0]:
             st.session_state["video_process_allowed"] = False
             st.session_state["video_logged_animals"] = []
             st.rerun()
+
         except Exception as exc:
             st.error(f"Video processing failed: {exc}")
         finally:
@@ -596,41 +896,10 @@ with tabs[0]:
                     Path(temp_path).unlink()
                 except Exception:
                     pass
-    # Training handling placed here so the app remains responsive while other tabs used.
-    if start_training:
-        # Basic validation
-        if not train_data_yaml:
-            st.sidebar.error("Please provide a path to data.yaml for training.")
-        else:
-            st.sidebar.info("Starting training — this may take a long time. Check logs below.")
-            with st.spinner("Training model... this may take several minutes/hours depending on dataset and settings"):
-                try:
-                    best_path = train_yolov8(
-                        data_yaml=train_data_yaml,
-                        epochs=int(train_epochs),
-                        imgsz=int(train_imgsz),
-                        batch=int(train_batch),
-                        base_model=model_path,
-                    )
-                    st.sidebar.success(f"Training finished. Best weights at: {best_path}")
-                    training_output.write(f"Training finished. Best weights: {best_path}")
-                    # Optionally update current model to use trained weights
-                    try:
-                        st.session_state["animal_detector"] = load_animal_detector(model_path=best_path)
-                        st.session_state["animal_detector_model_path"] = best_path
-                        st.sidebar.info("Loaded the newly trained model for inference.")
-                    except Exception:
-                        st.sidebar.warning("Could not auto-load the trained model. You can set the model path manually.")
-                except Exception as exc:
-                    st.sidebar.error(f"Training failed: {exc}")
-    elif current_source_id is not None:
-        st.info("Video source selected. Click 'Start Surveillance' to begin.")
-    else:
-        st.info("Select a video source to start frame-by-frame detection.")
 
 with tabs[1]:
     st.subheader("Detection History & Logs")
-    if st.button("Delete All Records"):
+    if st.button("Delete All Records", key="delete_all_records_btn"):
         delete_all_detections()
         st.success("All detection history cleared.")
         st.rerun()
@@ -645,6 +914,132 @@ with tabs[1]:
         st.dataframe(detections_df.sort_values(by="timestamp", ascending=False), width='stretch')
 
 with tabs[2]:
+    st.subheader("🎯 Custom Dataset Model Training (YOLOv8)")
+    st.markdown("Train or fine-tune YOLO models on custom animal datasets (Tiger, Leopard, Elephant, Wild Boar, etc.).")
+
+    col_train_guide, col_train_form = st.columns([1.1, 0.9])
+
+    with col_train_guide:
+        st.markdown(
+            """
+            ### 📋 Steps to Train Model on Custom Dataset (Guide)
+
+            #### 1. Data Collection & Annotation
+            - Collect high-quality images of target wildlife from camera traps, Roboflow, or Kaggle.
+            - Annotate bounding boxes using **Roboflow** (recommended) or **LabelImg**.
+            - Format must be **YOLOv8** (`class_id x_center y_center width height` normalized between `0.0` and `1.0`).
+
+            #### 2. Dataset Folder Structure
+            Ensure your dataset is organized in standard YOLO layout:
+            ```text
+            dataset_root/
+            ├── data.yaml
+            ├── images/
+            │   ├── train/  (training images)
+            │   └── val/    (validation images)
+            └── labels/
+                ├── train/  (training labels .txt)
+                └── val/    (validation labels .txt)
+            ```
+
+            #### 3. Creating `data.yaml`
+            Specify paths and class definitions:
+            ```yaml
+            path: ./tiger_dataset  # dataset root
+            train: images/train
+            val: images/val
+
+            nc: 1
+            names: ['tiger']
+            ```
+
+            #### 4. Training Methods
+            - **In-App Training:** Use the panel on the right to start training with 1 click.
+            - **Python Script:** Run `python train_tiger_model.py` in your terminal.
+            - **CLI Command:**
+              ```bash
+              yolo detect train data=tiger_dataset/data.yaml model=yolov8n.pt epochs=50 imgsz=640 batch=16
+              ```
+
+            #### 5. Deploy Trained Weights
+            Your best weights will be saved to:
+            `runs/train/<run_name>/weights/best.pt`
+            Copy or load them directly into the surveillance system!
+            """
+        )
+
+    with col_train_form:
+        st.markdown("### 🚀 Launch Custom Model Training")
+        
+        default_yaml = "tiger_dataset/data.yaml" if os.path.exists("tiger_dataset/data.yaml") else "data/data.yaml"
+        custom_yaml_path = st.text_input("Dataset YAML Path", value=default_yaml, help="Path to your dataset's data.yaml file")
+
+        # Dataset Validation Status
+        if os.path.exists(custom_yaml_path):
+            st.success(f"✅ Found dataset YAML at: `{custom_yaml_path}`")
+            try:
+                import yaml
+                with open(custom_yaml_path, "r") as f:
+                    yaml_data = yaml.safe_load(f)
+                class_names = yaml_data.get("names", [])
+                st.caption(f"📊 Classes defined ({len(class_names)}): `{class_names}`")
+            except Exception:
+                pass
+        else:
+            st.warning(f"⚠️ `{custom_yaml_path}` does not exist yet. Please extract or configure your dataset.")
+
+        c_ep, c_bs = st.columns(2)
+        with c_ep:
+            ui_epochs = st.number_input("Epochs", min_value=1, max_value=500, value=30, help="30-50 epochs recommended for fine-tuning")
+        with c_bs:
+            ui_batch = st.selectbox("Batch Size", options=[4, 8, 16, 32], index=2, help="16 is optimal for CPU/GPU balance")
+
+        c_sz, c_md = st.columns(2)
+        with c_sz:
+            ui_imgsz = st.selectbox("Image Size", options=[320, 480, 640], index=2, help="640 for best precision, 320 for fastest training")
+        with c_md:
+            ui_base_model = st.selectbox("Base Pretrained Model", options=["yolov8n.pt", "yolov8s.pt", "yolov8m.pt"], index=0)
+
+        auto_load = st.checkbox("Auto-load trained weights into active surveillance after training", value=True)
+
+        if st.button("🚀 Start Custom Model Training", width="stretch"):
+            if not os.path.exists(custom_yaml_path):
+                st.error(f"Cannot find dataset YAML at `{custom_yaml_path}`. Please verify the path.")
+            else:
+                with st.spinner(f"Training YOLOv8 on {custom_yaml_path} for {ui_epochs} epochs..."):
+                    try:
+                        best_weights_path = train_yolov8(
+                            data_yaml=custom_yaml_path,
+                            epochs=int(ui_epochs),
+                            imgsz=int(ui_imgsz),
+                            batch=int(ui_batch),
+                            base_model=ui_base_model,
+                        )
+                        st.success(f"🎉 Training Complete! Best weights saved to: `{best_weights_path}`")
+                        if auto_load and os.path.exists(best_weights_path):
+                            st.session_state["animal_detector"] = load_animal_detector(model_path=best_weights_path)
+                            st.session_state["animal_detector_model_path"] = best_weights_path
+                            st.success(f"✅ Loaded `{best_weights_path}` as active surveillance model!")
+                    except Exception as e:
+                        st.error(f"Training failed: {e}")
+
+        # Quick Model Deployer
+        st.markdown("---")
+        st.markdown("### 🔄 Active Model Deployer")
+        existing_weights = []
+        for cand in ["models/best.pt", "runs/detect/runs/tiger_detector/weights/best.pt", "runs/detect/weights/best.pt"]:
+            if os.path.exists(cand):
+                existing_weights.append(cand)
+        if existing_weights:
+            selected_weight = st.selectbox("Select Trained Weights to Deploy", existing_weights)
+            if st.button("Load Selected Weights into Surveillance", width="stretch"):
+                st.session_state["animal_detector"] = load_animal_detector(model_path=selected_weight)
+                st.session_state["animal_detector_model_path"] = selected_weight
+                st.success(f"Active model updated to `{selected_weight}`!")
+        else:
+            st.caption("No custom trained weights found in `models/` or `runs/` yet.")
+
+with tabs[3]:
     st.subheader("User Registration")
     st.markdown("Register new users to receive SMS and Email alerts when a high-risk animal is detected.")
     
@@ -670,10 +1065,10 @@ with tabs[2]:
     with col1:
         st.subheader("Registered Users")
     with col2:
-        if st.button("Reload Users 🔄", width="stretch"):
+        if st.button("Reload Users 🔄", key="reload_users_btn", width="stretch"):
             st.rerun()
     with col3:
-        if st.button("Sync Mobile 📥", width="stretch", help="Import all Firebase mobile users into registered users"):
+        if st.button("Sync Mobile 📥", key="sync_mobile_btn", width="stretch", help="Import all Firebase mobile users into registered users"):
             firebase_users = st.session_state["alert_manager"].get_firebase_users()
             current_users = get_all_users()
             existing_emails = {u["email"] for u in current_users if u.get("email")}
@@ -756,7 +1151,7 @@ with tabs[2]:
     else:
         st.info("No mobile app users found.")
 
-with tabs[3]:
+with tabs[4]:
     st.subheader("System Architecture & Info")
     st.markdown(
         """
@@ -774,3 +1169,4 @@ with tabs[3]:
     st.markdown(
         "This project uses OpenCV, YOLO via Ultralytics, Geopy for distance calculations, Twilio Voice for urgent alerts, and Streamlit for the web dashboard."
     )
+

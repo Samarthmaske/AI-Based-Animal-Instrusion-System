@@ -47,6 +47,7 @@ from email.mime.multipart import MIMEMultipart
 import os
 import re
 import requests
+import threading
 
 try:
     import firebase_admin
@@ -400,6 +401,38 @@ class AlertManager:
             "fcm_statuses": fcm_statuses,
             "message": alert_message,
         }
+
+    def send_alert_async(
+        self,
+        risk_level: str,
+        animal_name: str,
+        distance_km: float,
+        camera_id: str,
+        users: list = None,
+        detect_only_dangerous: bool = False,
+        confidence: float = 0.0,
+        on_complete=None,
+    ):
+        """Asynchronously dispatches send_alert in a background daemon thread so video streaming never blocks."""
+        def _worker():
+            try:
+                res = self.send_alert(
+                    risk_level=risk_level,
+                    animal_name=animal_name,
+                    distance_km=distance_km,
+                    camera_id=camera_id,
+                    users=users,
+                    detect_only_dangerous=detect_only_dangerous,
+                    confidence=confidence,
+                )
+                if on_complete:
+                    on_complete(res)
+            except Exception as e:
+                print(f"Async alert exception: {e}")
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        return t
 
     def _send_email(self, server, animal_name: str, camera_id: str, distance_km: float, to_email: str, detect_only_dangerous: bool = False) -> str:
         """Sends an email alert using an existing SMTP connection."""

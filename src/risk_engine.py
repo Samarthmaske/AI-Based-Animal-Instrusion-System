@@ -35,7 +35,10 @@ def _get_distance_threshold(label: str) -> float:
         if animal_name in tokens:
             return threshold
     return RISK_DISTANCE_THRESHOLD_KM
-    # Lightweight fallback using the haversine formula if geopy is not available.
+
+
+def _haversine_km(a: tuple, b: tuple) -> float:
+    """Lightweight fallback using the haversine formula if geopy is not available."""
     import math
 
     lat1, lon1 = a

@@ -49,6 +49,7 @@ class AnimalDetector:
             cooldown_seconds if cooldown_seconds is not None else self.DEFAULT_COOLDOWN_SECONDS
         )
         self.last_detection_time = defaultdict(lambda: 0.0)
+        self.last_boxes = []
 
         # Pre-warm models so inference starts immediately without initial PyTorch compilation lag
         dummy = np.zeros((320, 320, 3), dtype=np.uint8)
@@ -106,20 +107,36 @@ class AnimalDetector:
 
     def _draw_detection(self, frame, box, label, confidence):
         x1, y1, x2, y2 = map(int, box)
-        color = (0, 255, 0)
+        # Dangerous animals shown in high-alert red/orange, domestic/safe in emerald green
+        from config import DANGEROUS_ANIMALS
+        is_dangerous = any(d in label.lower() for d in DANGEROUS_ANIMALS)
+        color = (25, 35, 235) if is_dangerous else (45, 210, 55)
+
+        # 1. Bounding box rectangle
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
 
-        text = f"{label}: {confidence:.2f}"
-        text_size, _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+        # 2. Tag with animal name and confidence percentage
+        tag = f"{label.upper()} {int(confidence * 100)}%"
+        text_size, _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
         text_w, text_h = text_size
-        cv2.rectangle(frame, (x1, y1 - text_h - 8), (x1 + text_w + 8, y1), color, -1)
+
+        # Clamp tag position so it never overflows off-screen
+        tag_y1 = max(0, y1 - text_h - 8)
+        tag_y2 = y1 if y1 - text_h - 8 >= 0 else min(frame.shape[0], y1 + text_h + 8)
+        tag_x2 = min(frame.shape[1], x1 + text_w + 10)
+
+        # Filled pill background
+        cv2.rectangle(frame, (x1, tag_y1), (tag_x2, tag_y2), color, -1)
+
+        # Crisp white text with antialiasing
+        text_baseline = tag_y2 - 5 if y1 - text_h - 8 < 0 else y1 - 4
         cv2.putText(
             frame,
-            text,
-            (x1 + 4, y1 - 4),
+            tag,
+            (x1 + 5, text_baseline),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
-            (0, 0, 0),
+            0.52,
+            (255, 255, 255),
             1,
             cv2.LINE_AA,
         )
@@ -137,6 +154,7 @@ class AnimalDetector:
         """
         annotated_frame = frame.copy()
         detected_animals = {}
+        current_boxes = []
         now = time.time()
 
         for model in self.models:
@@ -166,7 +184,10 @@ class AnimalDetector:
                         detected_animals[label] = confidence
 
                     box_data = self._extract_xyxy(box.xyxy[0]).astype(int).tolist()
+                    current_boxes.append((box_data, label, confidence))
                     self._draw_detection(annotated_frame, box_data, label, confidence)
+
+        self.last_boxes = current_boxes
 
         # If tiger model detected 'tiger', suppress any false 'zebra' misclassification from base COCO model
         if "tiger" in detected_animals and "zebra" in detected_animals:
@@ -180,3 +201,82 @@ class AnimalDetector:
                 self.last_detection_time[animal_label] = now
 
         return annotated_frame, filtered_animals
+
+    def draw_cached_detections(self, frame):
+        """Quickly draws the last detected bounding boxes onto a new video frame in <1ms without re-running YOLO."""
+        annotated = frame.copy()
+        for box_data, label, conf in getattr(self, "last_boxes", []):
+            self._draw_detection(annotated, box_data, label, conf)
+        return annotated
+
+
+class AsyncAnimalDetector:
+    """Asynchronous threaded detector that decouples YOLO inference from the video rendering loop.
+
+    Ensures the surveillance video streams at full 25-30 FPS without frame-by-frame stutter,
+    while running YOLO inference in the background and continuously tracking bounding boxes.
+    """
+
+    def __init__(self, detector: AnimalDetector):
+        import threading
+        self.detector = detector
+        self.lock = threading.Lock()
+        self.pending_frame = None
+        self.active_boxes = []
+        self.pending_alerts = []
+        self.is_running = True
+        self.thread = threading.Thread(target=self._inference_worker, daemon=True)
+        self.thread.start()
+
+    def update_frame(self, frame, detect_only_dangerous: bool = False, min_confidence: float = 0.45):
+        """Pass the latest video frame to the background detector without blocking playback."""
+        with self.lock:
+            self.pending_frame = (frame.copy(), detect_only_dangerous, min_confidence)
+
+    def _inference_worker(self):
+        import time
+        while self.is_running:
+            item = None
+            with self.lock:
+                if self.pending_frame is not None:
+                    item = self.pending_frame
+                    self.pending_frame = None
+            if item is None:
+                time.sleep(0.005)
+                continue
+
+            frame, detect_only_dangerous, min_confidence = item
+            try:
+                _, detections = self.detector.process_video_frame(
+                    frame,
+                    detect_only_dangerous=detect_only_dangerous,
+                    min_confidence=min_confidence,
+                )
+                with self.lock:
+                    self.active_boxes = list(getattr(self.detector, "last_boxes", []))
+                    if detections:
+                        self.pending_alerts.extend(detections)
+            except Exception:
+                pass
+
+    def render_and_get_alerts(self, frame):
+        """Draw active detection bounding boxes onto current frame (<1ms) and return new alert triggers."""
+        with self.lock:
+            boxes = list(self.active_boxes)
+            alerts = list(self.pending_alerts)
+            self.pending_alerts.clear()
+
+        annotated = frame.copy()
+        for box_data, label, conf in boxes:
+            self.detector._draw_detection(annotated, box_data, label, conf)
+
+        return annotated, alerts
+
+    def clear(self):
+        with self.lock:
+            self.active_boxes.clear()
+            self.pending_alerts.clear()
+            self.pending_frame = None
+
+    def stop(self):
+        self.is_running = False
