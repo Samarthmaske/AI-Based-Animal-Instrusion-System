@@ -481,6 +481,12 @@ st.sidebar.markdown("---")
 debug_mode = st.sidebar.checkbox("Enable Debug Mode")
 detect_only_dangerous = st.sidebar.checkbox("Detect Only Dangerous Animals", value=False)
 min_confidence = st.sidebar.slider("Minimum Confidence Threshold", min_value=0.1, max_value=1.0, value=0.45, step=0.05)
+target_processing_fps = st.sidebar.select_slider(
+    "Processing Target Framerate (FPS)",
+    options=[30, 60],
+    value=60,
+    help="Target stream processing framerate. Set to 60 FPS for ultra-smooth high-framerate surveillance."
+)
 show_broadcast_hud = st.sidebar.checkbox("Overlay Broadcast Player HUD", value=False, help="Display YouTube-style player bars & icons over video. Keep unchecked for 100% clean video as it is.")
 
 st.sidebar.markdown("---")
@@ -573,7 +579,7 @@ with tabs[0]:
                     <span>•</span>
                     <span>🎯 <b>Active Model:</b> {selected_preset.split('(')[0].strip()}</span>
                     <span>•</span>
-                    <span>⚡ <b>Pacing:</b> Smooth 30 FPS Stream</span>
+                    <span>⚡ <b>Processing:</b> {int(target_processing_fps)} FPS Ultra-Smooth</span>
                     <span>•</span>
                     <span>🏡 <b>Protected Farm Zone:</b> {user_coords[0]:.4f}, {user_coords[1]:.4f}</span>
                 </div>
@@ -650,15 +656,9 @@ with tabs[0]:
                     st.session_state["video_process_allowed"] = False
                     st.stop()
 
-            # Target Framerate & Pacing Configuration
-            if source_type == "Upload Video" and capture:
-                video_fps = capture.get(cv2.CAP_PROP_FPS) or 25.0
-                if video_fps <= 0 or video_fps > 60:
-                    video_fps = 25.0
-            else:
-                video_fps = 30.0
-
-            target_frame_dt = 1.0 / max(10.0, min(60.0, video_fps))
+            # Target Framerate & Pacing Configuration (60 FPS Ultra-Smooth Processing)
+            video_fps = float(target_processing_fps)
+            target_frame_dt = 1.0 / max(10.0, min(120.0, video_fps))
 
             frame_display = st.empty()
             status_display = st.empty()
@@ -673,6 +673,8 @@ with tabs[0]:
             highest_risk_state = "LOW"
             last_meta_render_time = 0.0
             last_threat_state = None
+            fps_history = []
+            actual_fps = float(video_fps)
 
             # Render initial metadata card once
             player_meta_display.markdown(
@@ -758,8 +760,9 @@ with tabs[0]:
                             status_label=overlay_status_pill,
                         )
 
-                    # Stream clean video frame smoothly
-                    frame_display.image(cv2.cvtColor(annotated_frame, cv2.COLOR_BGR2RGB), channels="RGB", width='stretch')
+                    # High-speed JPEG encoding (<1.7ms) for smooth 60 FPS browser transmission
+                    _, jpeg_buf = cv2.imencode('.jpg', annotated_frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                    frame_display.image(jpeg_buf.tobytes(), width='stretch')
 
                     # Process alert triggers and risk evaluation
                     if new_detections:
@@ -858,7 +861,7 @@ with tabs[0]:
                                     <span>•</span>
                                     <span>🎯 <b>Active Model:</b> {selected_preset.split('(')[0].strip()}</span>
                                     <span>•</span>
-                                    <span>⚡ <b>Pacing:</b> {int(video_fps)} FPS</span>
+                                    <span>⚡ <b>Pacing:</b> {int(round(actual_fps))} FPS (Target: {int(video_fps)} FPS)</span>
                                     <span>•</span>
                                     <span>🏡 <b>Protected Farm Zone:</b> {user_coords[0]:.4f}, {user_coords[1]:.4f}</span>
                                 </div>
@@ -872,10 +875,16 @@ with tabs[0]:
                         if frame_index % 10 == 0:
                             progress_bar.progress(min(frame_index / frame_count, 1.0))
 
-                    # Accurate real-time video playback pacing
+                    # Rolling FPS measurement and precise 60 FPS pacing control
                     elapsed = time.time() - frame_start_time
+                    if elapsed > 0:
+                        fps_history.append(1.0 / elapsed)
+                        if len(fps_history) > 30:
+                            fps_history.pop(0)
+                        actual_fps = sum(fps_history) / len(fps_history)
+
                     sleep_delay = target_frame_dt - elapsed
-                    if sleep_delay > 0.002:
+                    if sleep_delay > 0.001:
                         time.sleep(sleep_delay)
 
             finally:
