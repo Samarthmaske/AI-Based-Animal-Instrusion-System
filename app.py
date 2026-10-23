@@ -1062,8 +1062,8 @@ with tabs[0]:
                             fps_history.pop(0)
                         actual_fps = sum(fps_history) / len(fps_history)
 
-                    # Precise Wall-Clock Pacing Control (normal 1.0x speed, zero drift)
-                    if source_type in ["Upload Video", "YouTube Stream"]:
+                    # Precise Wall-Clock Pacing Control (normal 1.0x speed for recorded video, zero drift)
+                    if source_type == "Upload Video":
                         target_pts = loop_start_perf + (frame_index * target_frame_dt)
                         sleep_delay = target_pts - time.perf_counter()
                         if sleep_delay > 0.001:

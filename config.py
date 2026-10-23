@@ -153,6 +153,22 @@ DOMESTIC_ANIMALS = [
 ANIMAL_KEYWORDS = sorted(set(WILD_ANIMALS + DOMESTIC_ANIMALS + ["bird"]))
 DANGEROUS_ANIMALS = WILD_ANIMALS
 
+# Marine and aquatic creatures that can be filtered out for terrestrial / farm surveillance
+AQUATIC_MARINE_ANIMALS = [
+    "whale",
+    "shark",
+    "jellyfish",
+    "squid",
+    "shrimp",
+    "starfish",
+    "seahorse",
+    "fish",
+    "goldfish",
+    "sea_turtle",
+    "sea_lion",
+    "harbor_seal",
+]
+
 import os
 
 def _get_setting(key: str, default: str) -> str:

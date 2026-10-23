@@ -484,10 +484,19 @@ class FastLiveCapture:
             self.thread = threading.Thread(target=self._snapshot_worker, daemon=True)
             self.thread.start()
         else:
-            self.cap = cv2.VideoCapture(src)
+            if isinstance(src, str) and (src.startswith("http://") or src.startswith("https://") or src.startswith("rtsp://")):
+                import os
+                os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "analyzeduration;1000000|probesize;1000000|reconnect;1|reconnect_streamed;1|reconnect_delay_max;2")
+                self.cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG)
+            else:
+                self.cap = cv2.VideoCapture(src)
             if isinstance(src, str):
                 self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             self.is_opened = self.cap.isOpened()
+            if not self.is_opened and isinstance(src, str) and (src.startswith("http://") or src.startswith("https://")):
+                time.sleep(0.4)
+                self.cap = cv2.VideoCapture(src)
+                self.is_opened = self.cap.isOpened()
             self.fps = 30.0
             if self.is_opened:
                 try:

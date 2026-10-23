@@ -143,11 +143,49 @@ class AnimalDetector:
             cv2.LINE_AA,
         )
 
-    def process_video_frame(self, frame, detect_only_dangerous: bool = False, min_confidence: float = 0.70):
+    def _apply_nms(self, boxes_list, iou_thresh: float = 0.45):
+        """Perform Non-Maximum Suppression across detections from multiple models.
+        
+        If two bounding boxes significantly overlap, keeps the one with higher confidence.
+        """
+        if not boxes_list:
+            return []
+        sorted_boxes = sorted(boxes_list, key=lambda x: x[2], reverse=True)
+        kept = []
+        for candidate in sorted_boxes:
+            c_box, c_label, c_conf = candidate
+            overlap = False
+            for k_box, k_label, k_conf in kept:
+                x1 = max(c_box[0], k_box[0])
+                y1 = max(c_box[1], k_box[1])
+                x2 = min(c_box[2], k_box[2])
+                y2 = min(c_box[3], k_box[3])
+                inter = max(0, x2 - x1) * max(0, y2 - y1)
+                a1 = max(0, c_box[2] - c_box[0]) * max(0, c_box[3] - c_box[1])
+                a2 = max(0, k_box[2] - k_box[0]) * max(0, k_box[3] - k_box[1])
+                union = a1 + a2 - inter
+                iou = (inter / union) if union > 0 else 0.0
+                if iou > iou_thresh:
+                    overlap = True
+                    break
+            if not overlap:
+                kept.append(candidate)
+        return kept
+
+    def process_video_frame(
+        self,
+        frame,
+        detect_only_dangerous: bool = False,
+        min_confidence: float = 0.55,
+        ignore_marine: bool = False,
+    ):
         """Process an OpenCV frame and return annotated frame plus detected animal info.
 
         Parameters:
             frame: BGR image frame from OpenCV.
+            detect_only_dangerous: If True, only trigger on apex predators and dangerous animals.
+            min_confidence: Minimum detection confidence threshold (default 0.55).
+            ignore_marine: If True, ignore aquatic/marine animals (Whale, Shark, Jellyfish, etc.).
 
         Returns:
             annotated_frame: Frame with drawn bounding boxes, labels, and confidences.
@@ -155,8 +193,7 @@ class AnimalDetector:
                 that passed the animal filter.
         """
         annotated_frame = frame.copy()
-        detected_animals = {}
-        current_boxes = []
+        raw_boxes = []
         now = time.time()
 
         for model in self.models:
@@ -181,15 +218,25 @@ class AnimalDetector:
                     if confidence < min_confidence:
                         continue
 
-                    # Keep the highest confidence for each animal label in the frame.
-                    if label not in detected_animals or confidence > detected_animals[label]:
-                        detected_animals[label] = confidence
+                    # Filter marine animals for land/farm security when requested
+                    if ignore_marine:
+                        from config import AQUATIC_MARINE_ANIMALS
+                        norm_lbl = self._normalize_label(label)
+                        if any(m in norm_lbl for m in AQUATIC_MARINE_ANIMALS):
+                            continue
 
                     box_data = self._extract_xyxy(box.xyxy[0]).astype(int).tolist()
-                    current_boxes.append((box_data, label, confidence))
-                    self._draw_detection(annotated_frame, box_data, label, confidence)
+                    raw_boxes.append((box_data, label, confidence))
 
-        self.last_boxes = current_boxes
+        # Perform cross-model NMS to suppress overlapping false detections (e.g., dog vs whale)
+        nms_boxes = self._apply_nms(raw_boxes, iou_thresh=0.45)
+        self.last_boxes = nms_boxes
+
+        detected_animals = {}
+        for box_data, label, confidence in nms_boxes:
+            self._draw_detection(annotated_frame, box_data, label, confidence)
+            if label not in detected_animals or confidence > detected_animals[label]:
+                detected_animals[label] = confidence
 
         # If tiger model detected 'tiger', suppress any false 'zebra' misclassification from base COCO model
         if "tiger" in detected_animals and "zebra" in detected_animals:
@@ -231,10 +278,16 @@ class AsyncAnimalDetector:
         self.thread = threading.Thread(target=self._inference_worker, daemon=True)
         self.thread.start()
 
-    def update_frame(self, frame, detect_only_dangerous: bool = False, min_confidence: float = 0.45):
+    def update_frame(
+        self,
+        frame,
+        detect_only_dangerous: bool = False,
+        min_confidence: float = 0.55,
+        ignore_marine: bool = False,
+    ):
         """Pass the latest video frame to the background detector without blocking playback."""
         with self.lock:
-            self.pending_frame = (frame.copy(), detect_only_dangerous, min_confidence)
+            self.pending_frame = (frame.copy(), detect_only_dangerous, min_confidence, ignore_marine)
         self.new_frame_event.set()
 
     @staticmethod
@@ -287,12 +340,13 @@ class AsyncAnimalDetector:
             if item is None:
                 continue
 
-            frame, detect_only_dangerous, min_confidence = item
+            frame, detect_only_dangerous, min_confidence, ignore_marine = item
             try:
                 _, detections = self.detector.process_video_frame(
                     frame,
                     detect_only_dangerous=detect_only_dangerous,
                     min_confidence=min_confidence,
+                    ignore_marine=ignore_marine,
                 )
                 raw_boxes = list(getattr(self.detector, "last_boxes", []))
                 smoothed_boxes = self._smooth_boxes(raw_boxes)
