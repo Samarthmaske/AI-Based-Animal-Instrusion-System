@@ -134,7 +134,11 @@ def extract_youtube_stream_url(raw_url: str) -> str:
     raise ValueError("No playable video stream found for this YouTube URL.")
 
 
-DEFAULT_ACTIVE_MODEL = "runs/detect/runs/tiger_detector/weights/best.pt, yolov8n.pt"
+DEFAULT_ACTIVE_MODEL = (
+    "models/animals80_best.pt"
+    if os.path.exists("models/animals80_best.pt")
+    else ("runs/detect/runs/tiger_detector/weights/best.pt, yolov8n.pt" if os.path.exists("runs/detect/runs/tiger_detector/weights/best.pt") else "yolov8n.pt")
+)
 
 
 @st.cache_resource
@@ -436,14 +440,21 @@ with st.sidebar.expander("🏡 Protected Farm / Resident Zone (Reference)", expa
 st.sidebar.markdown("---")
 st.sidebar.subheader("YOLO Wildlife Detection Model")
 tiger_weights = "models/best.pt" if os.path.exists("models/best.pt") else ("runs/detect/runs/tiger_detector/weights/best.pt" if os.path.exists("runs/detect/runs/tiger_detector/weights/best.pt") else "models/best.pt")
-model_presets = {
+animal80_weights = "models/animals80_best.pt" if os.path.exists("models/animals80_best.pt") else ("runs/detect/runs/train/animal_80_detector/weights/best.pt" if os.path.exists("runs/detect/runs/train/animal_80_detector/weights/best.pt") else None)
+
+model_presets = {}
+if animal80_weights:
+    model_presets["🐾 80 Animals Specialist (animals80_best.pt) [Active Dataset]"] = animal80_weights
+    model_presets["🐾 80 Animals + COCO Baseline (animals80_best.pt + yolov8n.pt)"] = f"{animal80_weights}, yolov8n.pt"
+
+model_presets.update({
     "🐅 Tiger Specialist + Wildlife (best.pt + yolov8n.pt)": f"{tiger_weights}, yolov8n.pt",
     "🐅 Tiger Specialist Only (best.pt)": tiger_weights,
     "🦁 All Wild Animals (YOLO-World + Tiger Specialist)": f"yolov8s-worldv2.pt, {tiger_weights}",
     "🌍 YOLO-World (Open-Vocabulary All Wildlife)": "yolov8s-worldv2.pt",
     "🐘 Base COCO Model (yolov8n.pt)": "yolov8n.pt",
     "⚙️ Custom Model Path(s)": "custom",
-}
+})
 selected_preset = st.sidebar.selectbox("Select Model Mode", list(model_presets.keys()), index=0)
 preset_path = model_presets[selected_preset]
 
