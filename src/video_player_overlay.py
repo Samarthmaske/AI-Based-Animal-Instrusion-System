@@ -28,117 +28,170 @@ def draw_player_overlay(
         return frame
 
     h, w = frame.shape[:2]
-    # Use copy for overlay blending
-    overlay = frame.copy()
 
-    # 1. Top dark gradient bar (42px high)
-    top_bar_h = min(42, int(h * 0.12))
-    top_roi = overlay[:top_bar_h, :]
-    cv2.rectangle(top_roi, (0, 0), (w, top_bar_h), (12, 16, 22), -1)
-    cv2.addWeighted(top_roi, 0.70, frame[:top_bar_h, :], 0.30, 0, frame[:top_bar_h, :])
+    # --- 1. SMOOTH GRADIENT BARS (Cinema Fade) ---
+    # Top Gradient: Fades from 70% dark at top to 0% at y=top_bar_h
+    top_bar_h = min(46, int(h * 0.15))
+    for y in range(top_bar_h):
+        alpha = 0.70 * (1.0 - (y / top_bar_h)) ** 1.2
+        frame[y, :] = (frame[y, :] * (1.0 - alpha) + np.array([8, 10, 14]) * alpha).astype(np.uint8)
 
-    # 2. Bottom dark gradient bar (60px high)
-    bot_bar_h = min(60, int(h * 0.18))
-    bot_roi = overlay[h - bot_bar_h : h, :]
-    cv2.rectangle(bot_roi, (0, 0), (w, bot_bar_h), (10, 12, 18), -1)
-    cv2.addWeighted(bot_roi, 0.80, frame[h - bot_bar_h : h, :], 0.20, 0, frame[h - bot_bar_h : h, :])
+    # Bottom Gradient: Fades from 0% at h - bot_bar_h to 88% dark at bottom
+    bot_bar_h = min(68, int(h * 0.22))
+    start_bot_y = h - bot_bar_h
+    for y in range(bot_bar_h):
+        cur_y = start_bot_y + y
+        alpha = 0.88 * (y / bot_bar_h) ** 1.3
+        frame[cur_y, :] = (frame[cur_y, :] * (1.0 - alpha) + np.array([6, 8, 12]) * alpha).astype(np.uint8)
 
-    # --- TOP CONTROLS ---
-    # Top-left: Camera Name & Mode pill
+    # --- 2. TOP BAR CONTROLS ---
+    # Top-left Camera Info
     cam_text = f"CAM: {camera_name}" if len(camera_name) < 32 else f"CAM: {camera_name[:28]}..."
-    cv2.putText(frame, cam_text, (16, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (245, 245, 245), 1, cv2.LINE_AA)
+    cv2.putText(frame, cam_text, (18, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (230, 235, 240), 1, cv2.LINE_AA)
 
-    # Top-right icons: Cast icon, CC, Gear
-    # Settings Gear icon
-    cv2.circle(frame, (w - 24, 22), 6, (220, 220, 220), 1, cv2.LINE_AA)
-    cv2.circle(frame, (w - 24, 22), 2, (220, 220, 220), -1, cv2.LINE_AA)
-    # CC box
-    cv2.rectangle(frame, (w - 58, 14), (w - 38, 30), (220, 220, 220), 1, cv2.LINE_AA)
-    cv2.putText(frame, "CC", (w - 55, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (220, 220, 220), 1, cv2.LINE_AA)
-    # Cast icon box
-    cv2.rectangle(frame, (w - 88, 14), (w - 68, 30), (220, 220, 220), 1, cv2.LINE_AA)
-    cv2.line(frame, (w - 85, 27), (w - 81, 27), (220, 220, 220), 1, cv2.LINE_AA)
+    # Top-right: Sleek LIVE Badge
+    badge_w, badge_h = 66, 22
+    bx = w - badge_w - 18
+    by = 12
 
-    # --- CENTER PLAY / PAUSE BUTTON ---
+    # Draw semi-transparent pill for top-right live badge
+    sub_top = frame[by : by + badge_h, bx : bx + badge_w].copy()
+    pill_overlay = np.full_like(sub_top, (18, 22, 32))
+    cv2.addWeighted(pill_overlay, 0.75, sub_top, 0.25, 0, frame[by : by + badge_h, bx : bx + badge_w])
+    cv2.rectangle(frame, (bx, by), (bx + badge_w, by + badge_h), (60, 72, 95), 1, cv2.LINE_AA)
+
+    if is_paused:
+        cv2.circle(frame, (bx + 11, by + 11), 4, (0, 190, 245), -1, cv2.LINE_AA)
+        cv2.putText(frame, "PAUSE", (bx + 20, by + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (210, 225, 240), 1, cv2.LINE_AA)
+    else:
+        pulse = 1 if (current_frame % 24) < 12 else 0
+        glow_rad = 6 + pulse
+        cv2.circle(frame, (bx + 11, by + 11), glow_rad, (40, 50, 240), 1, cv2.LINE_AA)
+        cv2.circle(frame, (bx + 11, by + 11), 4, (25, 25, 235), -1, cv2.LINE_AA)
+        cv2.putText(frame, "LIVE", (bx + 22, by + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (255, 255, 255), 1, cv2.LINE_AA)
+
+    # --- 3. CENTER PLAY / PAUSE OVERLAY ---
     if show_center_play or is_paused:
         cx, cy = w // 2, h // 2
-        r = min(40, int(min(w, h) * 0.12))
-        circle_overlay = frame.copy()
-        cv2.circle(circle_overlay, (cx, cy), r, (15, 15, 20), -1)
-        cv2.circle(circle_overlay, (cx, cy), r, (255, 255, 255), 2, cv2.LINE_AA)
-        cv2.addWeighted(circle_overlay, 0.65, frame, 0.35, 0, frame)
+        r = min(36, int(min(w, h) * 0.12))
 
-        # White Play Triangle
-        tri_size = int(r * 0.45)
-        pt1 = (cx - int(tri_size * 0.6), cy - tri_size)
-        pt2 = (cx - int(tri_size * 0.6), cy + tri_size)
-        pt3 = (cx + tri_size, cy)
-        triangle_cnt = np.array([pt1, pt2, pt3], np.int32)
-        cv2.fillPoly(frame, [triangle_cnt], (255, 255, 255), cv2.LINE_AA)
+        c_roi = frame[cy - r - 4 : cy + r + 4, cx - r - 4 : cx + r + 4]
+        if c_roi.shape[0] > 0 and c_roi.shape[1] > 0:
+            c_mask = np.zeros(c_roi.shape[:2], dtype=np.uint8)
+            cv2.circle(c_mask, (r + 4, r + 4), r, 255, -1)
+            c_overlay = c_roi.copy()
+            cv2.circle(c_overlay, (r + 4, r + 4), r, (12, 16, 22), -1)
+            cv2.circle(c_overlay, (r + 4, r + 4), r, (220, 230, 240), 2, cv2.LINE_AA)
+            frame[cy - r - 4 : cy + r + 4, cx - r - 4 : cx + r + 4] = np.where(
+                c_mask[:, :, None] == 255,
+                cv2.addWeighted(c_overlay, 0.75, c_roi, 0.25, 0),
+                c_roi
+            )
 
-    # --- BOTTOM CONTROLS ---
-    bar_y = h - 20
-    bar_start_x = 16
-    bar_end_x = w - 16
-    total_bar_w = bar_end_x - bar_start_x
+        # White play triangle
+        tri_s = int(r * 0.44)
+        p1 = (cx - int(tri_s * 0.5), cy - tri_s)
+        p2 = (cx - int(tri_s * 0.5), cy + tri_s)
+        p3 = (cx + tri_s, cy)
+        cv2.fillPoly(frame, [np.array([p1, p2, p3], np.int32)], (255, 255, 255), cv2.LINE_AA)
 
-    if total_frames > 0 and not is_live:
-        progress = max(0.0, min(1.0, current_frame / max(1, total_frames)))
+        pause_txt = "PAUSED" if is_paused else "READY"
+        t_sz = cv2.getTextSize(pause_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)[0]
+        cv2.putText(frame, pause_txt, (cx - t_sz[0] // 2, cy + r + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (230, 235, 245), 1, cv2.LINE_AA)
+
+    # --- 4. BOTTOM CONTROLS ---
+    ctrl_y = h - 34   # Buttons and badges vertical center
+
+    # 1. Start / Pause Icon
+    btn_x = 18
+    if is_paused:
+        # Play triangle ▶
+        p1 = (btn_x + 1, ctrl_y - 7)
+        p2 = (btn_x + 1, ctrl_y + 7)
+        p3 = (btn_x + 13, ctrl_y)
+        cv2.fillPoly(frame, [np.array([p1, p2, p3], np.int32)], (240, 245, 255), cv2.LINE_AA)
     else:
-        progress = 1.0
+        # Two sleek pause bars ⏸
+        cv2.rectangle(frame, (btn_x, ctrl_y - 7), (btn_x + 4, ctrl_y + 7), (240, 245, 255), -1, cv2.LINE_AA)
+        cv2.rectangle(frame, (btn_x + 8, ctrl_y - 7), (btn_x + 12, ctrl_y + 7), (240, 245, 255), -1, cv2.LINE_AA)
 
+    # 2. Bottom LIVE Badge / Indicator
+    live_x = btn_x + 28
+    if is_paused:
+        cv2.circle(frame, (live_x + 4, ctrl_y), 4, (0, 190, 245), -1, cv2.LINE_AA)
+        cv2.putText(frame, "PAUSED", (live_x + 14, ctrl_y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (210, 220, 235), 1, cv2.LINE_AA)
+        cur_x = live_x + 84
+    else:
+        cv2.circle(frame, (live_x + 4, ctrl_y), 5, (40, 50, 255), 1, cv2.LINE_AA)
+        cv2.circle(frame, (live_x + 4, ctrl_y), 3, (25, 25, 235), -1, cv2.LINE_AA)
+        cv2.putText(frame, "LIVE", (live_x + 14, ctrl_y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 1, cv2.LINE_AA)
+        cur_x = live_x + 58
+
+    # 3. Timestamp
     current_sec = int(current_frame / max(1.0, fps))
     cur_m, cur_s = divmod(current_sec, 60)
-
-    # 1. Timeline Scrubber Track (Gray background track)
-    cv2.line(frame, (bar_start_x, bar_y), (bar_end_x, bar_y), (75, 80, 88), 3, cv2.LINE_AA)
-
-    # 2. Red Progress Fill
-    progress_w = int(total_bar_w * progress)
-    fill_end_x = bar_start_x + progress_w
-    if progress_w > 0:
-        cv2.line(frame, (bar_start_x, bar_y), (fill_end_x, bar_y), (35, 35, 240), 3, cv2.LINE_AA)
-
-    # 3. Bright Red Scrubber Thumb / Circle
-    scrubber_x = fill_end_x
-    cv2.circle(frame, (scrubber_x, bar_y), 6, (35, 35, 240), -1, cv2.LINE_AA)
-    cv2.circle(frame, (scrubber_x, bar_y), 7, (255, 255, 255), 1, cv2.LINE_AA)
-
-    # 4. Bottom Information: Left side
-    text_y = h - 35
-    if is_live:
-        # Red pulsing Live Dot + LIVE text
-        cv2.circle(frame, (22, text_y - 4), 5, (30, 30, 235), -1, cv2.LINE_AA)
-        cv2.circle(frame, (22, text_y - 4), 7, (80, 80, 255), 1, cv2.LINE_AA)
-        cv2.putText(frame, "LIVE", (34, text_y), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (245, 245, 245), 1, cv2.LINE_AA)
-
-        # Chapter / Zone Badge: e.g. [ Zone A • Active Feed ]
-        cv2.rectangle(frame, (85, text_y - 14), (230, text_y + 4), (32, 42, 60), -1)
-        cv2.rectangle(frame, (85, text_y - 14), (230, text_y + 4), (65, 85, 120), 1)
-        cv2.putText(frame, status_label, (92, text_y - 1), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1, cv2.LINE_AA)
-    else:
+    if not is_live and total_frames > 0:
         tot_sec = int(total_frames / max(1.0, fps))
         tot_m, tot_s = divmod(tot_sec, 60)
         time_str = f"{cur_m:02d}:{cur_s:02d} / {tot_m:02d}:{tot_s:02d}"
-        cv2.putText(frame, time_str, (16, text_y), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (235, 235, 235), 1, cv2.LINE_AA)
-        time_w = cv2.getTextSize(time_str, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)[0][0]
+    else:
+        time_str = f"{cur_m:02d}:{cur_s:02d}"
 
-        # Chapter / Zone pill badge next to timestamp
-        badge_x = 24 + time_w
-        badge_w = 145
-        cv2.rectangle(frame, (badge_x, text_y - 14), (badge_x + badge_w, text_y + 4), (32, 42, 60), -1)
-        cv2.rectangle(frame, (badge_x, text_y - 14), (badge_x + badge_w, text_y + 4), (65, 85, 120), 1)
-        cv2.putText(frame, status_label, (badge_x + 8, text_y - 1), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1, cv2.LINE_AA)
+    cv2.putText(frame, time_str, (cur_x, ctrl_y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (190, 200, 215), 1, cv2.LINE_AA)
+    time_w = cv2.getTextSize(time_str, cv2.FONT_HERSHEY_SIMPLEX, 0.38, 1)[0][0]
 
-    # 5. Bottom Right: Fullscreen bracket icon
-    fs_x = w - 24
-    fs_y = text_y - 4
-    cv2.line(frame, (fs_x - 7, fs_y - 6), (fs_x - 3, fs_y - 6), (220, 220, 220), 1, cv2.LINE_AA)
-    cv2.line(frame, (fs_x - 7, fs_y - 6), (fs_x - 7, fs_y - 2), (220, 220, 220), 1, cv2.LINE_AA)
-    cv2.line(frame, (fs_x + 7, fs_y + 6), (fs_x + 3, fs_y + 6), (220, 220, 220), 1, cv2.LINE_AA)
-    cv2.line(frame, (fs_x + 7, fs_y + 6), (fs_x + 7, fs_y + 2), (220, 220, 220), 1, cv2.LINE_AA)
-    cv2.line(frame, (fs_x - 5, fs_y - 4), (fs_x - 1, fs_y), (220, 220, 220), 1, cv2.LINE_AA)
-    cv2.line(frame, (fs_x + 5, fs_y + 4), (fs_x + 1, fs_y), (220, 220, 220), 1, cv2.LINE_AA)
+    # 4. Status Badge Pill
+    status_x = cur_x + time_w + 14
+    is_threat = "HIGH" in status_label.upper() or "DETECTED" in status_label.upper()
+    pill_border = (60, 60, 235) if is_threat else (60, 78, 105)
+    pill_bg = (24, 16, 28) if is_threat else (16, 22, 34)
+    pill_text_col = (255, 120, 120) if is_threat else (210, 225, 245)
+
+    s_len = min(24, len(status_label))
+    s_label_display = status_label[:s_len]
+    s_sz = cv2.getTextSize(s_label_display, cv2.FONT_HERSHEY_SIMPLEX, 0.35, 1)[0]
+    pill_w = s_sz[0] + 16
+
+    if status_x + pill_w < w - 30:
+        py1, py2 = ctrl_y - 10, ctrl_y + 8
+        pill_sub = frame[py1:py2, status_x : status_x + pill_w]
+        if pill_sub.shape[0] > 0 and pill_sub.shape[1] > 0:
+            p_fill = np.full_like(pill_sub, pill_bg)
+            cv2.addWeighted(p_fill, 0.70, pill_sub, 0.30, 0, frame[py1:py2, status_x : status_x + pill_w])
+            cv2.rectangle(frame, (status_x, py1), (status_x + pill_w, py2), pill_border, 1, cv2.LINE_AA)
+            cv2.putText(frame, s_label_display, (status_x + 8, ctrl_y + 3), cv2.FONT_HERSHEY_SIMPLEX, 0.35, pill_text_col, 1, cv2.LINE_AA)
+
+    # 5. Fullscreen Bracket Icon on right
+    fs_x = w - 22
+    fs_y = ctrl_y
+    cv2.line(frame, (fs_x - 5, fs_y - 5), (fs_x - 1, fs_y - 5), (180, 195, 210), 1, cv2.LINE_AA)
+    cv2.line(frame, (fs_x - 5, fs_y - 5), (fs_x - 5, fs_y - 1), (180, 195, 210), 1, cv2.LINE_AA)
+    cv2.line(frame, (fs_x + 5, fs_y + 5), (fs_x + 1, fs_y + 5), (180, 195, 210), 1, cv2.LINE_AA)
+    cv2.line(frame, (fs_x + 5, fs_y + 5), (fs_x + 5, fs_y + 1), (180, 195, 210), 1, cv2.LINE_AA)
+
+    # --- 5. TIMELINE SCRUBBER TRACK (y = h - 14) ---
+    track_y = h - 14
+    track_start_x = 18
+    track_end_x = w - 18
+    track_w = track_end_x - track_start_x
+
+    if total_frames > 0 and not is_live:
+        prog = max(0.0, min(1.0, current_frame / max(1, total_frames)))
+    else:
+        prog = 1.0 if not is_live else min(1.0, (current_frame % 300) / 300.0)
+
+    # Background gray track (2px)
+    cv2.line(frame, (track_start_x, track_y), (track_end_x, track_y), (60, 68, 80), 2, cv2.LINE_AA)
+
+    # Red progress line (2px)
+    fill_w = int(track_w * prog)
+    if fill_w > 0:
+        cv2.line(frame, (track_start_x, track_y), (track_start_x + fill_w, track_y), (25, 25, 235), 2, cv2.LINE_AA)
+
+    # Scrubber thumb circle
+    thumb_x = track_start_x + fill_w
+    cv2.circle(frame, (thumb_x, track_y), 4, (25, 25, 235), -1, cv2.LINE_AA)
+    cv2.circle(frame, (thumb_x, track_y), 5, (255, 255, 255), 1, cv2.LINE_AA)
 
     return frame
 

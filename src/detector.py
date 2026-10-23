@@ -22,13 +22,15 @@ class AnimalDetector:
         raw_paths = [p.strip() for p in self.model_path.split(",") if p.strip()]
         model_paths = []
         for p in raw_paths:
-            if "best.pt" in p:
+            if os.path.exists(p):
+                model_paths.append(p)
+            elif "best.pt" in p:
                 if os.path.exists("models/best.pt"):
                     model_paths.append("models/best.pt")
                 elif os.path.exists("runs/detect/runs/tiger_detector/weights/best.pt"):
                     model_paths.append("runs/detect/runs/tiger_detector/weights/best.pt")
                 else:
-                    print(f"Notice: Tiger model weights {p} not found. Skipping specialist model.")
+                    print(f"Notice: Specialist model weights '{p}' not found. Skipping.")
             else:
                 model_paths.append(p)
         if not model_paths:
@@ -235,6 +237,44 @@ class AsyncAnimalDetector:
             self.pending_frame = (frame.copy(), detect_only_dangerous, min_confidence)
         self.new_frame_event.set()
 
+    @staticmethod
+    def _box_iou(b1, b2):
+        x1 = max(b1[0], b2[0])
+        y1 = max(b1[1], b2[1])
+        x2 = min(b1[2], b2[2])
+        y2 = min(b1[3], b2[3])
+        inter = max(0, x2 - x1) * max(0, y2 - y1)
+        a1 = max(0, b1[2] - b1[0]) * max(0, b1[3] - b1[1])
+        a2 = max(0, b2[2] - b2[0]) * max(0, b2[3] - b2[1])
+        union = a1 + a2 - inter
+        return (inter / union) if union > 0 else 0.0
+
+    def _smooth_boxes(self, new_boxes):
+        if not self.active_boxes or not new_boxes:
+            return new_boxes
+
+        smoothed = []
+        for n_box, n_label, n_conf in new_boxes:
+            best_match = None
+            best_iou = 0.30
+            for p_box, p_label, _ in self.active_boxes:
+                if p_label == n_label:
+                    iou = self._box_iou(n_box, p_box)
+                    if iou > best_iou:
+                        best_iou = iou
+                        best_match = p_box
+
+            if best_match is not None:
+                # 70% new detection, 30% previous frame for jitter-free fluid tracking
+                s_box = [
+                    int(round(0.7 * n + 0.3 * p))
+                    for n, p in zip(n_box, best_match)
+                ]
+                smoothed.append((s_box, n_label, n_conf))
+            else:
+                smoothed.append((n_box, n_label, n_conf))
+        return smoothed
+
     def _inference_worker(self):
         while self.is_running:
             self.new_frame_event.wait(timeout=0.04)
@@ -254,8 +294,10 @@ class AsyncAnimalDetector:
                     detect_only_dangerous=detect_only_dangerous,
                     min_confidence=min_confidence,
                 )
+                raw_boxes = list(getattr(self.detector, "last_boxes", []))
+                smoothed_boxes = self._smooth_boxes(raw_boxes)
                 with self.lock:
-                    self.active_boxes = list(getattr(self.detector, "last_boxes", []))
+                    self.active_boxes = smoothed_boxes
                     if detections:
                         self.pending_alerts.extend(detections)
             except Exception:

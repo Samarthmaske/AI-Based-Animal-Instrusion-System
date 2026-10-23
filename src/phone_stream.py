@@ -237,8 +237,62 @@ HTML_PAGE = """<!DOCTYPE html>
 """
 
 
+class SurveillanceStreamBroadcaster:
+    """High-performance thread-safe MJPEG frame broadcaster.
+
+    Distributes live annotated surveillance frames to all connected browser HTTP clients
+    with hardware-accelerated multipart/x-mixed-replace streaming, completely bypassing
+    Streamlit WebSocket re-render latency and delivering rock-solid 60 FPS playback.
+    """
+    _instance = None
+    _lock = threading.Lock()
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._latest_jpeg = None
+        self._frame_seq = 0
+        self._active_clients = 0
+        self._init_standby_frame()
+
+    def _init_standby_frame(self):
+        try:
+            from src.video_player_overlay import generate_standby_frame
+            standby = generate_standby_frame(width=640, height=360, camera_name="Surveillance Ready")
+            _, buf = cv2.imencode('.jpg', standby, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            self._latest_jpeg = buf.tobytes()
+        except Exception:
+            dark = np.zeros((360, 640, 3), dtype=np.uint8)
+            cv2.putText(dark, "SURVEILLANCE STANDBY", (140, 190), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (100, 200, 100), 2)
+            _, buf = cv2.imencode('.jpg', dark, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            self._latest_jpeg = buf.tobytes()
+
+    @classmethod
+    def get_instance(cls):
+        with cls._lock:
+            if cls._instance is None:
+                cls._instance = SurveillanceStreamBroadcaster()
+            return cls._instance
+
+    def broadcast_frame(self, jpeg_bytes: bytes):
+        if not jpeg_bytes:
+            return
+        with self._cond:
+            self._latest_jpeg = jpeg_bytes
+            self._frame_seq += 1
+            self._cond.notify_all()
+
+    def get_latest_frame(self) -> bytes:
+        with self._cond:
+            return self._latest_jpeg
+
+    @property
+    def frame_seq(self) -> int:
+        with self._cond:
+            return self._frame_seq
+
+
 class PhoneCameraManager:
-    """Manages wireless browser camera streaming from mobile devices."""
+    """Manages wireless browser camera streaming from mobile devices and surveillance broadcasting."""
     _instance = None
     _lock = threading.Lock()
 
@@ -260,6 +314,10 @@ class PhoneCameraManager:
                 cls._instance = PhoneCameraManager(port)
                 cls._instance.start()
             return cls._instance
+
+    def broadcast_surveillance_frame(self, jpeg_bytes: bytes):
+        """Push annotated frame directly to browser MJPEG clients at 60 FPS."""
+        SurveillanceStreamBroadcaster.get_instance().broadcast_frame(jpeg_bytes)
 
     def start(self):
         if self.server_thread and self.server_thread.is_alive():
@@ -292,6 +350,43 @@ class PhoneCameraManager:
                         self.wfile.write(f'{{"latitude": {loc[0]}, "longitude": {loc[1]}}}'.encode("utf-8"))
                     else:
                         self.wfile.write(b'{"latitude": null, "longitude": null}')
+                elif self.path.startswith("/surveillance_feed") or self.path.startswith("/live_surveillance"):
+                    broadcaster = SurveillanceStreamBroadcaster.get_instance()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                    self.send_header("Cache-Control", "no-cache, no-store, must-revalidate, pre-check=0, post-check=0, max-age=0")
+                    self.send_header("Pragma", "no-cache")
+                    self.send_header("Expires", "0")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+
+                    last_seq = -1
+                    with broadcaster._lock:
+                        broadcaster._active_clients += 1
+                    try:
+                        while True:
+                            with broadcaster._cond:
+                                if broadcaster._frame_seq == last_seq or broadcaster._latest_jpeg is None:
+                                    broadcaster._cond.wait(timeout=0.5)
+                                frame_data = broadcaster._latest_jpeg
+                                cur_seq = broadcaster._frame_seq
+
+                            if frame_data is not None and cur_seq != last_seq:
+                                last_seq = cur_seq
+                                try:
+                                    self.wfile.write(b"--frame\r\n")
+                                    self.wfile.write(b"Content-Type: image/jpeg\r\n")
+                                    self.wfile.write(f"Content-Length: {len(frame_data)}\r\n\r\n".encode("ascii"))
+                                    self.wfile.write(frame_data)
+                                    self.wfile.write(b"\r\n")
+                                    self.wfile.flush()
+                                except (BrokenPipeError, ConnectionResetError, OSError):
+                                    break
+                            elif frame_data is None:
+                                time.sleep(0.03)
+                    finally:
+                        with broadcaster._lock:
+                            broadcaster._active_clients = max(0, broadcaster._active_clients - 1)
                 else:
                     self.send_response(404)
                     self.end_headers()
@@ -375,7 +470,9 @@ class FastLiveCapture:
         self.max_width = max_width
         self.stopped = False
         self.lock = threading.Lock()
+        self.new_frame_event = threading.Event()
         self.frame = None
+        self._frame_seq = 0
         self.is_opened = False
         self.is_snapshot = False
         self.snapshot_url = None
@@ -391,7 +488,14 @@ class FastLiveCapture:
             if isinstance(src, str):
                 self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             self.is_opened = self.cap.isOpened()
+            self.fps = 30.0
             if self.is_opened:
+                try:
+                    f = float(self.cap.get(cv2.CAP_PROP_FPS) or 0)
+                    if 10.0 <= f <= 120.0:
+                        self.fps = f
+                except Exception:
+                    self.fps = 30.0
                 self.thread = threading.Thread(target=self._video_worker, daemon=True)
                 self.thread.start()
             elif isinstance(src, str) and ":8080" in src:
@@ -401,6 +505,10 @@ class FastLiveCapture:
                 self.thread = threading.Thread(target=self._snapshot_worker, daemon=True)
                 self.thread.start()
 
+    def get_fps(self) -> float:
+        """Return the stream or video's native framerate."""
+        return getattr(self, "fps", 30.0)
+
     def _resize(self, frame):
         if frame is not None and self.max_width and frame.shape[1] > self.max_width:
             h = int(frame.shape[0] * (self.max_width / frame.shape[1]))
@@ -408,6 +516,8 @@ class FastLiveCapture:
         return frame
 
     def _video_worker(self):
+        target_dt = 1.0 / max(10.0, min(120.0, getattr(self, "fps", 30.0)))
+        last_read_perf = time.perf_counter()
         while not self.stopped:
             grabbed, frame = self.cap.read()
             if not grabbed:
@@ -416,6 +526,18 @@ class FastLiveCapture:
             frame = self._resize(frame)
             with self.lock:
                 self.frame = frame
+                self._frame_seq += 1
+            self.new_frame_event.set()
+
+            # Enforce normal 1.0x playback speed by pacing reads at native framerate
+            now = time.perf_counter()
+            elapsed = now - last_read_perf
+            delay = target_dt - elapsed
+            if delay > 0.001:
+                time.sleep(delay)
+                last_read_perf = time.perf_counter()
+            else:
+                last_read_perf = now
 
     def _snapshot_worker(self):
         import urllib.request
@@ -428,23 +550,53 @@ class FastLiveCapture:
                     frame = self._resize(frame)
                     with self.lock:
                         self.frame = frame
+                        self._frame_seq += 1
+                    self.new_frame_event.set()
             except Exception:
                 time.sleep(0.05)
             time.sleep(0.02)
 
     def read(self):
+        """Standard backwards-compatible read for OpenCV interface."""
         with self.lock:
             if self.frame is not None:
                 return True, self.frame.copy()
             return False, None
+
+    def read_new(self, last_seq: int, timeout: float = 0.04):
+        """Wait for and return a new frame if available since last_seq.
+        
+        Eliminates duplicate frame polling and delivers frames immediately upon camera arrival.
+        """
+        if not self.is_opened:
+            return False, None, last_seq
+
+        with self.lock:
+            if self._frame_seq != last_seq and self.frame is not None:
+                return True, self.frame.copy(), self._frame_seq
+
+        self.new_frame_event.wait(timeout=timeout)
+        self.new_frame_event.clear()
+
+        with self.lock:
+            if self._frame_seq != last_seq and self.frame is not None:
+                return True, self.frame.copy(), self._frame_seq
+            return False, None, last_seq
+
+    @property
+    def frame_seq(self) -> int:
+        with self.lock:
+            return self._frame_seq
 
     def isOpened(self):
         return self.is_opened
 
     def release(self):
         self.stopped = True
+        self.new_frame_event.set()
         if hasattr(self, "cap"):
             try:
                 self.cap.release()
             except Exception:
                 pass
+

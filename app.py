@@ -8,6 +8,11 @@ from pathlib import Path
 os.environ["OPENCV_FFMPEG_LOGLEVEL"] = "-8"
 os.environ["OPENCV_LOG_LEVEL"] = "ERROR"
 
+# Stabilize OpenBLAS/OMP memory allocation in multi-threaded Windows environments
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+
 # Silence harmless Windows asyncio ConnectionResetError (WinError 10054) on browser reload/disconnect
 if sys.platform == "win32":
     try:
@@ -481,13 +486,26 @@ st.sidebar.markdown("---")
 debug_mode = st.sidebar.checkbox("Enable Debug Mode")
 detect_only_dangerous = st.sidebar.checkbox("Detect Only Dangerous Animals", value=False)
 min_confidence = st.sidebar.slider("Minimum Confidence Threshold", min_value=0.1, max_value=1.0, value=0.45, step=0.05)
+playback_speed = st.sidebar.select_slider(
+    "Surveillance Playback Speed",
+    options=[0.5, 0.75, 1.0, 1.25, 1.5],
+    value=1.0,
+    format_func=lambda x: f"{x}x (Normal Speed)" if x == 1.0 else f"{x}x",
+    help="Control surveillance playback speed. 1.0x runs at standard real-time natural speed."
+)
 target_processing_fps = st.sidebar.select_slider(
     "Processing Target Framerate (FPS)",
     options=[30, 60],
-    value=60,
-    help="Target stream processing framerate. Set to 60 FPS for ultra-smooth high-framerate surveillance."
+    value=30,
+    help="Target stream processing framerate. Set to 30 FPS for standard or 60 FPS for high-framerate hardware streaming."
 )
-show_broadcast_hud = st.sidebar.checkbox("Overlay Broadcast Player HUD", value=False, help="Display YouTube-style player bars & icons over video. Keep unchecked for 100% clean video as it is.")
+stream_display_mode = st.sidebar.radio(
+    "Video Rendering Engine",
+    ["⚡ Ultra-Smooth Hardware Stream (60 FPS MJPEG)", "🌐 Standard WebSocket Stream"],
+    index=0,
+    help="Ultra-Smooth mode streams directly to browser hardware video decoder via port 8088 MJPEG, completely eliminating Streamlit UI lag."
+)
+show_broadcast_hud = st.sidebar.checkbox("Overlay Player Controls (LIVE, Timeline, Start/Pause)", value=True, help="Display live icon, timeline, and start-pause button over surveillance video.")
 
 st.sidebar.markdown("---")
 st.sidebar.markdown(
@@ -547,13 +565,37 @@ with tabs[0]:
     # 1. CENTER SURVEILLANCE CONTROLS (Requirement 1)
     if not is_surveillance_active:
         # Centered Standby Video Player with YouTube-style Interface (Requirement 4)
-        standby_img = generate_standby_frame(
-            width=640,
-            height=360,
-            camera_name=active_cam_label,
-            source_type_label=source_type,
-        )
-        st.image(cv2.cvtColor(standby_img, cv2.COLOR_BGR2RGB), channels="RGB", width='stretch')
+        if stream_display_mode.startswith("⚡"):
+            stream_url = f"http://127.0.0.1:8088/surveillance_feed?t={int(time.time() * 1000)}"
+            st.markdown(
+                f"""
+                <div style="position: relative; width: 100%; border-radius: 14px; overflow: hidden; background: #000; box-shadow: 0 10px 30px rgba(0,0,0,0.6); border: 1px solid rgba(255,255,255,0.1);">
+                    <img id="surveillance_standby_img" 
+                         src="{stream_url}" 
+                         style="width: 100%; display: block; object-fit: contain; min-height: 380px; max-height: 720px;" 
+                         alt="Surveillance Standby" 
+                         onerror="this.onerror=null; setTimeout(() => {{ this.src='http://' + (window.location.hostname || '127.0.0.1') + ':8088/surveillance_feed?t=' + Date.now(); }}, 1000);" />
+                </div>
+                <script>
+                    (function() {{
+                        const host = window.location.hostname || '127.0.0.1';
+                        const img = document.getElementById('surveillance_standby_img');
+                        if (img && host !== 'localhost' && host !== '127.0.0.1') {{
+                            img.src = 'http://' + host + ':8088/surveillance_feed?t=' + Date.now();
+                        }}
+                    }})();
+                </script>
+                """,
+                unsafe_allow_html=True
+            )
+        else:
+            standby_img = generate_standby_frame(
+                width=640,
+                height=360,
+                camera_name=active_cam_label,
+                source_type_label=source_type,
+            )
+            st.image(cv2.cvtColor(standby_img, cv2.COLOR_BGR2RGB), channels="RGB", width='stretch')
 
         # Center Start Surveillance Action Button
         st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
@@ -561,6 +603,8 @@ with tabs[0]:
         with btn_col_c:
             if st.button("▶ START SURVEILLANCE", key="center_main_start_btn", width="stretch"):
                 st.session_state["video_process_allowed"] = True
+                st.session_state["surveillance_paused"] = False
+                st.session_state["video_last_frame_idx"] = 0
                 st.session_state["video_logged_animals"] = []
                 st.session_state["alert_cooldown_map"] = {}
                 st.rerun()
@@ -579,7 +623,7 @@ with tabs[0]:
                     <span>•</span>
                     <span>🎯 <b>Active Model:</b> {selected_preset.split('(')[0].strip()}</span>
                     <span>•</span>
-                    <span>⚡ <b>Processing:</b> {int(target_processing_fps)} FPS Ultra-Smooth</span>
+                    <span>⚡ <b>Speed:</b> {'1.0x (Normal Speed)' if playback_speed == 1.0 else f'{playback_speed}x'} • {'Ultra-Smooth 60 FPS' if stream_display_mode.startswith('⚡') else 'Standard Stream'}</span>
                     <span>•</span>
                     <span>🏡 <b>Protected Farm Zone:</b> {user_coords[0]:.4f}, {user_coords[1]:.4f}</span>
                 </div>
@@ -592,12 +636,22 @@ with tabs[0]:
             st.info("💡 Select a video source in the sidebar or upload a clip, then click **'START SURVEILLANCE'** above.")
 
     else:
-        # Stop Button Centered at top of active feed
-        btn_col_l, btn_col_c, btn_col_r = st.columns([1, 2, 1])
+        # Play / Pause & Stop Buttons Centered at top of active feed
+        is_paused = st.session_state.get("surveillance_paused", False)
+        btn_col_l, btn_col_c, btn_col_r = st.columns([1, 3, 1])
         with btn_col_c:
-            if st.button("🛑 STOP SURVEILLANCE", key="center_main_stop_btn", width="stretch"):
-                st.session_state["video_process_allowed"] = False
-                st.rerun()
+            b_col1, b_col2 = st.columns(2)
+            with b_col1:
+                pause_btn_text = "▶ START / RESUME" if is_paused else "⏸ PAUSE"
+                if st.button(pause_btn_text, key="center_main_pause_btn", width="stretch"):
+                    st.session_state["surveillance_paused"] = not is_paused
+                    st.rerun()
+            with b_col2:
+                if st.button("🛑 STOP SURVEILLANCE", key="center_main_stop_btn", width="stretch"):
+                    st.session_state["video_process_allowed"] = False
+                    st.session_state["surveillance_paused"] = False
+                    st.session_state["video_last_frame_idx"] = 0
+                    st.rerun()
 
         video_source_path = None
         temp_path = None
@@ -656,25 +710,88 @@ with tabs[0]:
                     st.session_state["video_process_allowed"] = False
                     st.stop()
 
-            # Target Framerate & Pacing Configuration (60 FPS Ultra-Smooth Processing)
-            video_fps = float(target_processing_fps)
+            # Detect native video framerate to maintain 1.0x normal real-time speed
+            native_fps = 30.0
+            if source_type == "Upload Video" and capture:
+                try:
+                    f = float(capture.get(cv2.CAP_PROP_FPS) or 0)
+                    if 10.0 <= f <= 120.0:
+                        native_fps = f
+                except Exception:
+                    pass
+            elif hasattr(capture, "get_fps"):
+                native_fps = capture.get_fps()
+            elif hasattr(capture, "cap"):
+                try:
+                    f = float(capture.cap.get(cv2.CAP_PROP_FPS) or 0)
+                    if 10.0 <= f <= 120.0:
+                        native_fps = f
+                except Exception:
+                    pass
+
+            # Enforce normal 1.0x real-world playback speed (multiplied by user playback speed setting)
+            video_fps = native_fps * float(playback_speed)
             target_frame_dt = 1.0 / max(10.0, min(120.0, video_fps))
 
             frame_display = st.empty()
             status_display = st.empty()
             player_meta_display = st.empty()
             debug_display = st.empty()
-            progress_bar = st.progress(0) if (source_type == "Upload Video" and capture) else None
+            progress_bar = None
             frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0) if (capture and source_type == "Upload Video") else 0
             frame_index = 0
+            if source_type == "Upload Video" and capture:
+                last_saved_idx = st.session_state.get("video_last_frame_idx", 0)
+                if 0 < last_saved_idx < frame_count:
+                    capture.set(cv2.CAP_PROP_POS_FRAMES, last_saved_idx)
+                    frame_index = last_saved_idx
+
+            if "last_annotated_frame" not in st.session_state or st.session_state["last_annotated_frame"] is None:
+                if capture and capture.isOpened():
+                    _ret, _init_f = capture.read()
+                    if _ret and _init_f is not None:
+                        if _init_f.shape[1] > 640:
+                            _h = int(_init_f.shape[0] * (640 / _init_f.shape[1]))
+                            _init_f = cv2.resize(_init_f, (640, _h), interpolation=cv2.INTER_LINEAR)
+                        st.session_state["last_annotated_frame"] = _init_f
+                        if source_type == "Upload Video":
+                            capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
+
             st.session_state["alert_cooldown_map"] = st.session_state.get("alert_cooldown_map", {})
 
-            phone_mgr = PhoneCameraManager.get_instance(8088) if is_phone_browser else None
+            phone_mgr = PhoneCameraManager.get_instance(8088)
             highest_risk_state = "LOW"
             last_meta_render_time = 0.0
             last_threat_state = None
             fps_history = []
             actual_fps = float(video_fps)
+            last_frame_seq = -1
+            loop_start_perf = time.perf_counter()
+
+            # If Ultra-Smooth hardware streaming mode is selected, render the native MJPEG stream element once
+            if stream_display_mode.startswith("⚡"):
+                stream_url = f"http://127.0.0.1:8088/surveillance_feed?t={int(time.time() * 1000)}"
+                frame_display.markdown(
+                    f"""
+                    <div style="position: relative; width: 100%; border-radius: 14px; overflow: hidden; background: #000; box-shadow: 0 10px 30px rgba(0,0,0,0.6); border: 1px solid rgba(255,255,255,0.1);">
+                        <img id="surveillance_live_stream_img" 
+                             src="{stream_url}" 
+                             style="width: 100%; display: block; object-fit: contain; min-height: 380px; max-height: 720px;" 
+                             alt="Live Surveillance Stream" 
+                             onerror="this.onerror=null; setTimeout(() => {{ this.src='http://' + (window.location.hostname || '127.0.0.1') + ':8088/surveillance_feed?t=' + Date.now(); }}, 1000);" />
+                    </div>
+                    <script>
+                        (function() {{
+                            const host = window.location.hostname || '127.0.0.1';
+                            const img = document.getElementById('surveillance_live_stream_img');
+                            if (img && host !== 'localhost' && host !== '127.0.0.1') {{
+                                img.src = 'http://' + host + ':8088/surveillance_feed?t=' + Date.now();
+                            }}
+                        }})();
+                    </script>
+                    """,
+                    unsafe_allow_html=True
+                )
 
             # Render initial metadata card once
             player_meta_display.markdown(
@@ -692,7 +809,7 @@ with tabs[0]:
                         <span>•</span>
                         <span>🎯 <b>Active Model:</b> {selected_preset.split('(')[0].strip()}</span>
                         <span>•</span>
-                        <span>⚡ <b>Pacing:</b> {int(video_fps)} FPS</span>
+                        <span>⚡ <b>Speed:</b> {'1.0x (Normal Speed)' if playback_speed == 1.0 else f'{playback_speed}x'} ({int(round(native_fps))} Native FPS)</span>
                         <span>•</span>
                         <span>🏡 <b>Protected Farm Zone:</b> {user_coords[0]:.4f}, {user_coords[1]:.4f}</span>
                     </div>
@@ -701,32 +818,60 @@ with tabs[0]:
                 unsafe_allow_html=True
             )
 
-            # Asynchronous detector decouples YOLO inference so video streams at full 25-30 FPS!
+            # Asynchronous detector decouples YOLO inference so video streams at full 60 FPS!
             async_detector = AsyncAnimalDetector(st.session_state["animal_detector"])
 
             try:
                 while (is_phone_browser or (capture and capture.isOpened())):
-                    frame_start_time = time.time()
+                    frame_start_time = time.perf_counter()
 
                     if not st.session_state.get("video_process_allowed"):
                         break
+
+                    # When paused, hold the current surveillance frame with player overlay & center play icon
+                    if st.session_state.get("surveillance_paused", False):
+                        if st.session_state.get("last_annotated_frame") is not None:
+                            paused_frame = draw_player_overlay(
+                                st.session_state["last_annotated_frame"].copy(),
+                                current_frame=frame_index,
+                                total_frames=frame_count,
+                                fps=video_fps,
+                                is_live=(source_type != "Upload Video"),
+                                camera_name=active_cam_label,
+                                show_center_play=True,
+                                is_paused=True,
+                                status_label="SURVEILLANCE PAUSED",
+                            )
+                            _, p_buf = cv2.imencode('.jpg', paused_frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
+                            p_bytes = p_buf.tobytes()
+                            phone_mgr.broadcast_surveillance_frame(p_bytes)
+                            if not stream_display_mode.startswith("⚡"):
+                                frame_display.image(p_bytes, width='stretch')
+                        time.sleep(0.04)
+                        continue
 
                     if is_phone_browser:
                         frame = phone_mgr.get_latest_frame()
                         if frame is None:
                             status_display.warning(f"⏳ Waiting for phone camera stream... Open [{phone_mgr.get_browser_stream_url()}]({phone_mgr.get_browser_stream_url()}) on phone & tap 'Start Camera'.")
-                            time.sleep(0.1)
+                            time.sleep(0.04)
                             continue
                         live_phone_loc = phone_mgr.get_phone_location()
                         if live_phone_loc:
                             camera_coords = live_phone_loc
                     else:
-                        success, frame = capture.read()
-                        if not success:
-                            if source_type != "Upload Video":
-                                time.sleep(0.02)
+                        if source_type != "Upload Video" and hasattr(capture, "read_new"):
+                            success, frame, last_frame_seq = capture.read_new(last_frame_seq, timeout=target_frame_dt)
+                            if not success or frame is None:
+                                time.sleep(0.005)
                                 continue
-                            break
+                        else:
+                            success, frame = capture.read()
+                            if not success:
+                                if source_type != "Upload Video":
+                                    time.sleep(0.02)
+                                    continue
+                                break
 
                     # Keep frame resolution balanced for ultra-smooth video streaming
                     if frame is not None and frame.shape[1] > 640:
@@ -743,7 +888,10 @@ with tabs[0]:
                     # Draw model bounding boxes cleanly on top of the original video (clean video as it is!)
                     annotated_frame, new_detections = async_detector.render_and_get_alerts(frame)
 
-                    # Optional: Draw broadcast overlay only if explicitly checked in sidebar
+                    st.session_state["last_annotated_frame"] = annotated_frame.copy()
+                    st.session_state["video_last_frame_idx"] = frame_index
+
+                    # Draw player overlay with prominent LIVE icon, timeline scrubber, and start-pause button
                     if show_broadcast_hud:
                         overlay_status_pill = "Surveillance Active"
                         if async_detector.active_boxes:
@@ -756,13 +904,20 @@ with tabs[0]:
                             is_live=(source_type != "Upload Video"),
                             camera_name=active_cam_label,
                             show_center_play=False,
-                            is_paused=False,
+                            is_paused=st.session_state.get("surveillance_paused", False),
                             status_label=overlay_status_pill,
                         )
 
-                    # High-speed JPEG encoding (<1.7ms) for smooth 60 FPS browser transmission
-                    _, jpeg_buf = cv2.imencode('.jpg', annotated_frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
-                    frame_display.image(jpeg_buf.tobytes(), width='stretch')
+                    # High-speed JPEG encoding (<1.2ms) for butter-smooth 60 FPS transmission
+                    _, jpeg_buf = cv2.imencode('.jpg', annotated_frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
+                    jpeg_bytes = jpeg_buf.tobytes()
+
+                    # Push frame to native hardware-accelerated browser stream
+                    phone_mgr.broadcast_surveillance_frame(jpeg_bytes)
+
+                    # Only update Streamlit's WebSocket image if in standard WebSocket mode
+                    if not stream_display_mode.startswith("⚡"):
+                        frame_display.image(jpeg_bytes, width='stretch')
 
                     # Process alert triggers and risk evaluation
                     if new_detections:
@@ -839,9 +994,9 @@ with tabs[0]:
                         status_display.markdown(banner_html, unsafe_allow_html=True)
                         st.session_state["last_alert_html"] = banner_html
 
-                    # Only update metadata card when threat state changes or periodically (1.5s) to avoid UI congestion
+                    # Only update metadata card when threat state changes or periodically (2.0s) to avoid UI congestion
                     now_t = time.time()
-                    if (highest_risk_state != last_threat_state) or (now_t - last_meta_render_time >= 1.5):
+                    if (highest_risk_state != last_threat_state) or (now_t - last_meta_render_time >= 2.0):
                         last_threat_state = highest_risk_state
                         last_meta_render_time = now_t
                         player_meta_display.markdown(
@@ -861,7 +1016,7 @@ with tabs[0]:
                                     <span>•</span>
                                     <span>🎯 <b>Active Model:</b> {selected_preset.split('(')[0].strip()}</span>
                                     <span>•</span>
-                                    <span>⚡ <b>Pacing:</b> {int(round(actual_fps))} FPS (Target: {int(video_fps)} FPS)</span>
+                                    <span>⚡ <b>Speed:</b> {'1.0x (Normal Speed)' if playback_speed == 1.0 else f'{playback_speed}x'} • {int(round(actual_fps))} FPS</span>
                                     <span>•</span>
                                     <span>🏡 <b>Protected Farm Zone:</b> {user_coords[0]:.4f}, {user_coords[1]:.4f}</span>
                                 </div>
@@ -871,30 +1026,49 @@ with tabs[0]:
                         )
 
                     frame_index += 1
-                    if progress_bar and frame_count > 0:
+                    if progress_bar is not None and frame_count > 0:
                         if frame_index % 10 == 0:
                             progress_bar.progress(min(frame_index / frame_count, 1.0))
 
-                    # Rolling FPS measurement and precise 60 FPS pacing control
-                    elapsed = time.time() - frame_start_time
-                    if elapsed > 0:
-                        fps_history.append(1.0 / elapsed)
+                    # Rolling FPS measurement
+                    frame_dur = time.perf_counter() - frame_start_time
+                    if frame_dur > 0:
+                        fps_history.append(1.0 / frame_dur)
                         if len(fps_history) > 30:
                             fps_history.pop(0)
                         actual_fps = sum(fps_history) / len(fps_history)
 
-                    sleep_delay = target_frame_dt - elapsed
-                    if sleep_delay > 0.001:
-                        time.sleep(sleep_delay)
+                    # Precise Wall-Clock Pacing Control (normal 1.0x speed, zero drift)
+                    if source_type in ["Upload Video", "YouTube Stream"]:
+                        target_pts = loop_start_perf + (frame_index * target_frame_dt)
+                        sleep_delay = target_pts - time.perf_counter()
+                        if sleep_delay > 0.001:
+                            time.sleep(sleep_delay)
+                        elif sleep_delay < -0.1:
+                            # Re-align clock reference if lagging behind
+                            loop_start_perf = time.perf_counter() - (frame_index * target_frame_dt)
+                    else:
+                        sleep_delay = target_frame_dt - frame_dur
+                        if sleep_delay > 0.001:
+                            time.sleep(sleep_delay)
 
             finally:
                 async_detector.stop()
+                if phone_mgr:
+                    try:
+                        standby_frame = generate_standby_frame(width=640, height=360, camera_name=active_cam_label, source_type_label=source_type)
+                        _, standby_buf = cv2.imencode('.jpg', standby_frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                        phone_mgr.broadcast_surveillance_frame(standby_buf.tobytes())
+                    except Exception:
+                        pass
 
             if capture is not None:
                 capture.release()
             st.success("Surveillance stream stopped.")
             st.session_state["video_process_allowed"] = False
             st.session_state["video_logged_animals"] = []
+            st.session_state["surveillance_paused"] = False
+            st.session_state["video_last_frame_idx"] = 0
             st.rerun()
 
         except Exception as exc:
@@ -980,7 +1154,7 @@ with tabs[2]:
     with col_train_form:
         st.markdown("### 🚀 Launch Custom Model Training")
         
-        default_yaml = "tiger_dataset/data.yaml" if os.path.exists("tiger_dataset/data.yaml") else "data/data.yaml"
+        default_yaml = "Animal Dataset/data.yaml" if os.path.exists("Animal Dataset/data.yaml") else ("tiger_dataset/data.yaml" if os.path.exists("tiger_dataset/data.yaml") else "data/data.yaml")
         custom_yaml_path = st.text_input("Dataset YAML Path", value=default_yaml, help="Path to your dataset's data.yaml file")
 
         # Dataset Validation Status
@@ -1036,9 +1210,20 @@ with tabs[2]:
         st.markdown("---")
         st.markdown("### 🔄 Active Model Deployer")
         existing_weights = []
-        for cand in ["models/best.pt", "runs/detect/runs/tiger_detector/weights/best.pt", "runs/detect/weights/best.pt"]:
-            if os.path.exists(cand):
+        for cand in [
+            "models/best.pt",
+            "runs/train/animal_80_detector/weights/best.pt",
+            "runs/detect/runs/tiger_detector/weights/best.pt",
+            "runs/detect/weights/best.pt",
+        ]:
+            if os.path.exists(cand) and cand not in existing_weights:
                 existing_weights.append(cand)
+        runs_train_dir = Path("runs/train")
+        if runs_train_dir.exists():
+            for p in runs_train_dir.glob("**/best.pt"):
+                str_p = str(p).replace("\\", "/")
+                if str_p not in existing_weights:
+                    existing_weights.append(str_p)
         if existing_weights:
             selected_weight = st.selectbox("Select Trained Weights to Deploy", existing_weights)
             if st.button("Load Selected Weights into Surveillance", width="stretch"):
