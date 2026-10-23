@@ -49,8 +49,11 @@ def train(
     workers: int = None,
     project: str = "runs/train",
     name: str = "animal_80_detector",
+    resume: bool = False,
 ):
     """Run YOLOv8 training on the 80-class dataset."""
+    import gc
+
     try:
         from ultralytics import YOLO
     except ImportError:
@@ -77,37 +80,55 @@ def train(
         else:
             batch = 4
 
-    print(f"\nConfiguration:")
-    print(f"  Dataset YAML: {data_yaml}")
-    print(f"  Base Model:   {base_model}")
-    print(f"  Epochs:       {epochs}")
-    print(f"  Batch Size:   {batch}")
-    print(f"  Image Size:   {imgsz}")
-    print(f"  Workers:      {num_workers}")
-    print(f"  Device:       {target_device}")
-    print(f"  Output Dir:   {project}/{name}\n")
+    # Determine if resuming from checkpoint
+    checkpoint_candidates = [
+        Path("runs/detect/runs/train") / name / "weights" / "last.pt",
+        Path(project) / name / "weights" / "last.pt",
+    ]
+    existing_ckpt = next((p for p in checkpoint_candidates if p.exists()), None)
 
-    print(f"Loading base model: {base_model}...")
-    model = YOLO(base_model)
+    if resume and existing_ckpt:
+        print(f"\nResuming training from checkpoint: {existing_ckpt}")
+        model = YOLO(str(existing_ckpt))
+        model.add_callback("on_train_epoch_end", lambda t: gc.collect())
+        results = model.train(resume=True)
+    else:
+        print(f"\nConfiguration:")
+        print(f"  Dataset YAML: {data_yaml}")
+        print(f"  Base Model:   {base_model}")
+        print(f"  Epochs:       {epochs}")
+        print(f"  Batch Size:   {batch}")
+        print(f"  Image Size:   {imgsz}")
+        print(f"  Workers:      {num_workers}")
+        print(f"  Device:       {target_device}")
+        print(f"  Output Dir:   {project}/{name}\n")
 
-    print("Starting training on 80 animal classes...")
-    results = model.train(
-        data=data_yaml,
-        epochs=epochs,
-        batch=batch,
-        imgsz=imgsz,
-        device=target_device,
-        project=project,
-        name=name,
-        exist_ok=True,
-        workers=num_workers,
-        amp=True,  # Automatic Mixed Precision for speed and VRAM saving
-    )
+        print(f"Loading base model: {base_model}...")
+        model = YOLO(base_model)
+        model.add_callback("on_train_epoch_end", lambda t: gc.collect())
 
-    run_dir = Path(project) / name
-    best_weights = run_dir / "weights" / "best.pt"
+        print("Starting training on 80 animal classes...")
+        results = model.train(
+            data=data_yaml,
+            epochs=epochs,
+            batch=batch,
+            imgsz=imgsz,
+            device=target_device,
+            project=project,
+            name=name,
+            exist_ok=True,
+            workers=num_workers,
+            amp=True,  # Automatic Mixed Precision for speed and VRAM saving
+        )
 
-    if best_weights.exists():
+    # Locate best.pt from run output
+    possible_best = [
+        Path("runs/detect/runs/train") / name / "weights" / "best.pt",
+        Path(project) / name / "weights" / "best.pt",
+    ]
+    best_weights = next((p for p in possible_best if p.exists()), None)
+
+    if best_weights and best_weights.exists():
         os.makedirs("models", exist_ok=True)
         deployed_dest = Path("models/animals80_best.pt")
         shutil.copy(best_weights, deployed_dest)
@@ -120,7 +141,7 @@ def train(
         print("1. In Streamlit UI: Select 'models/animals80_best.pt' under 'Model Training & Management' -> 'Active Model Deployer'")
         print("2. Or pass it when initializing: AnimalDetector('models/animals80_best.pt')")
     else:
-        print(f"\nTraining completed, but weights file not found at {best_weights}. Check {run_dir}.")
+        print(f"\nTraining completed, but weights file not found. Check runs/detect/runs/train/{name}.")
 
 
 def parse_args():
@@ -133,6 +154,7 @@ def parse_args():
     parser.add_argument("--device", type=str, default=None, help="Device to train on (e.g., '0' or 'cpu')")
     parser.add_argument("--workers", type=int, default=None, help="Dataloader workers (0 prevents Windows pagefile error 1455)")
     parser.add_argument("--name", type=str, default="animal_80_detector", help="Run name")
+    parser.add_argument("--resume", action="store_true", help="Resume training from last checkpoint")
     return parser.parse_args()
 
 
@@ -147,4 +169,5 @@ if __name__ == "__main__":
         device=args.device,
         workers=args.workers,
         name=args.name,
+        resume=args.resume,
     )
