@@ -87,25 +87,37 @@ def fetch_http_frame(url: str):
         return None
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
 def extract_youtube_stream_url(raw_url: str) -> str:
-    """Extract a direct playable stream URL (MP4 or HLS/m3u8) from YouTube for OpenCV."""
+    """Extract a fast, direct playable stream URL from YouTube optimized for OpenCV."""
     import yt_dlp
 
     url = raw_url.strip()
     if not url.startswith(("http://", "https://")):
         url = f"https://www.youtube.com/watch?v={url}"
 
+    # Target smooth, fast-starting 360p-720p streams that match surveillance display (640px)
+    format_spec = "18/22/230/231/229/best[height<=480]/best[height<=720]/best[ext=mp4]/best"
     ydl_opts = {
-        "format": "best[ext=mp4]/bestvideo[ext=mp4]/best[protocol^=m3u8]/bestvideo/best",
+        "format": format_spec,
         "quiet": True,
         "no_warnings": True,
+        "skip_download": True,
+        "socket_timeout": 8,
     }
     info = None
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except Exception:
-        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl_fallback:
+        fallback_opts = {
+            "format": "best[height<=720]/best[ext=mp4]/best",
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "socket_timeout": 8,
+        }
+        with yt_dlp.YoutubeDL(fallback_opts) as ydl_fallback:
             info = ydl_fallback.extract_info(url, download=False)
 
     if not info:
@@ -115,16 +127,17 @@ def extract_youtube_stream_url(raw_url: str) -> str:
     if info.get("url"):
         return info["url"]
 
-    # 2. Extract video stream from available formats
+    # 2. Extract video stream from available formats, preferring 360p-720p
     formats = info.get("formats", [])
     valid_formats = [f for f in formats if f.get("vcodec") != "none" and f.get("url")]
     if valid_formats:
         def format_rank(f):
-            h = f.get("height") or 0
-            is_mp4 = 1 if f.get("ext") == "mp4" else 0
-            return (is_mp4, h)
+            h = f.get("height") or 360
+            res_penalty = abs(h - 480)
+            is_mp4 = 0 if f.get("ext") == "mp4" else 1
+            return (res_penalty, is_mp4)
         valid_formats.sort(key=format_rank)
-        return valid_formats[-1]["url"]
+        return valid_formats[0]["url"]
 
     # 3. Fallback to any available format with URL
     for f in reversed(formats):
