@@ -34,8 +34,10 @@ def train_yolov8(
     run_name = name or f"custom_{int(time.time())}"
     model = YOLO(base_model)
 
+    import sys
+    workers = 0 if sys.platform == "win32" else 2
     # Call the train API. This is a blocking call and will run until training finishes.
-    model.train(data=data_yaml, epochs=epochs, imgsz=imgsz, batch=batch, project=project, name=run_name, exist_ok=True)
+    model.train(data=data_yaml, epochs=epochs, imgsz=imgsz, batch=batch, project=project, name=run_name, exist_ok=True, workers=workers)
 
     run_dir = Path(project) / run_name
 

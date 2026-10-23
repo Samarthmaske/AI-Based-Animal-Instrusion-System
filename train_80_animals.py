@@ -46,6 +46,7 @@ def train(
     imgsz: int = 640,
     base_model: str = "yolov8n.pt",
     device: str = None,
+    workers: int = None,
     project: str = "runs/train",
     name: str = "animal_80_detector",
 ):
@@ -63,6 +64,7 @@ def train(
 
     detected_device, vram_gb = check_environment()
     target_device = device if device is not None else (0 if detected_device != "cpu" else "cpu")
+    num_workers = workers if workers is not None else (0 if sys.platform == "win32" else 2)
 
     # Guardrails for batch size based on VRAM
     if batch is None:
@@ -81,6 +83,7 @@ def train(
     print(f"  Epochs:       {epochs}")
     print(f"  Batch Size:   {batch}")
     print(f"  Image Size:   {imgsz}")
+    print(f"  Workers:      {num_workers}")
     print(f"  Device:       {target_device}")
     print(f"  Output Dir:   {project}/{name}\n")
 
@@ -97,7 +100,7 @@ def train(
         project=project,
         name=name,
         exist_ok=True,
-        workers=2,
+        workers=num_workers,
         amp=True,  # Automatic Mixed Precision for speed and VRAM saving
     )
 
@@ -128,6 +131,7 @@ def parse_args():
     parser.add_argument("--imgsz", type=int, default=640, help="Image resolution (320, 480, or 640)")
     parser.add_argument("--model", type=str, default="yolov8n.pt", help="Pretrained base model (yolov8n.pt, yolov8s.pt)")
     parser.add_argument("--device", type=str, default=None, help="Device to train on (e.g., '0' or 'cpu')")
+    parser.add_argument("--workers", type=int, default=None, help="Dataloader workers (0 prevents Windows pagefile error 1455)")
     parser.add_argument("--name", type=str, default="animal_80_detector", help="Run name")
     return parser.parse_args()
 
@@ -141,5 +145,6 @@ if __name__ == "__main__":
         imgsz=args.imgsz,
         base_model=args.model,
         device=args.device,
+        workers=args.workers,
         name=args.name,
     )
