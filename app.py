@@ -476,6 +476,7 @@ if preset_path == "custom":
 else:
     model_path = preset_path
     st.sidebar.caption(f"Active weights: `{model_path}`")
+    st.sidebar.caption("💡 *Tip: The 80-animal dataset focuses on wildlife (no domestic Dog/Cat). To detect domestic pets or livestock alongside wildlife, select **'🐾 80 Animals + COCO Baseline'**.*")
 
 if "animal_detector_model_path" not in st.session_state or st.session_state["animal_detector_model_path"] != model_path:
     import os
@@ -509,7 +510,19 @@ st.sidebar.info("🎯 **Custom Model Training:** Switch to the **'Model Training
 st.sidebar.markdown("---")
 debug_mode = st.sidebar.checkbox("Enable Debug Mode")
 detect_only_dangerous = st.sidebar.checkbox("Detect Only Dangerous Animals", value=False)
-min_confidence = st.sidebar.slider("Minimum Confidence Threshold", min_value=0.1, max_value=1.0, value=0.45, step=0.05)
+ignore_marine = st.sidebar.checkbox(
+    "🌊 Ignore Marine / Sea Animals (Whale, Shark, etc.)",
+    value=True,
+    help="Prevents marine animal false positives (Whale, Shark, Jellyfish) in terrestrial / farm surveillance."
+)
+min_confidence = st.sidebar.slider(
+    "Minimum Confidence Threshold",
+    min_value=0.1,
+    max_value=1.0,
+    value=0.55,
+    step=0.05,
+    help="Recommended 0.55 - 0.65 to eliminate background noise and tree branch false positives."
+)
 playback_speed = st.sidebar.select_slider(
     "Surveillance Playback Speed",
     options=[0.5, 0.75, 1.0, 1.25, 1.5],
@@ -906,7 +919,8 @@ with tabs[0]:
                     async_detector.update_frame(
                         frame,
                         detect_only_dangerous=detect_only_dangerous,
-                        min_confidence=float(min_confidence)
+                        min_confidence=float(min_confidence),
+                        ignore_marine=ignore_marine,
                     )
 
                     # Draw model bounding boxes cleanly on top of the original video (clean video as it is!)
