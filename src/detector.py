@@ -284,6 +284,8 @@ class AsyncAnimalDetector:
         detect_only_dangerous: bool = False,
         min_confidence: float = 0.55,
         ignore_marine: bool = False,
+        *args,
+        **kwargs,
     ):
         """Pass the latest video frame to the background detector without blocking playback."""
         with self.lock:

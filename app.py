@@ -50,6 +50,12 @@ from src.database import (
     get_all_users,
     update_user,
 )
+import importlib
+import src.detector
+try:
+    importlib.reload(src.detector)
+except Exception:
+    pass
 from src.detector import AnimalDetector, AsyncAnimalDetector
 from src.risk_engine import calculate_distance, evaluate_risk
 from src.train import train_yolov8
@@ -916,12 +922,19 @@ with tabs[0]:
                         frame = cv2.resize(frame, (640, h), interpolation=cv2.INTER_LINEAR)
 
                     # Send latest frame to background YOLO detector (non-blocking!)
-                    async_detector.update_frame(
-                        frame,
-                        detect_only_dangerous=detect_only_dangerous,
-                        min_confidence=float(min_confidence),
-                        ignore_marine=ignore_marine,
-                    )
+                    try:
+                        async_detector.update_frame(
+                            frame,
+                            detect_only_dangerous=detect_only_dangerous,
+                            min_confidence=float(min_confidence),
+                            ignore_marine=ignore_marine,
+                        )
+                    except TypeError:
+                        async_detector.update_frame(
+                            frame,
+                            detect_only_dangerous=detect_only_dangerous,
+                            min_confidence=float(min_confidence),
+                        )
 
                     # Draw model bounding boxes cleanly on top of the original video (clean video as it is!)
                     annotated_frame, new_detections = async_detector.render_and_get_alerts(frame)
