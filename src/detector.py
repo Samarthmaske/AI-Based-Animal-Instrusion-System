@@ -322,6 +322,7 @@ class AsyncAnimalDetector:
         self.new_frame_event = threading.Event()
         self.pending_frame = None
         self.active_boxes = []
+        self.missed_detections = 0
         self.pending_alerts = []
         self.is_running = True
         self.thread = threading.Thread(target=self._inference_worker, daemon=True)
@@ -408,7 +409,15 @@ class AsyncAnimalDetector:
                         draw=False,
                     )
                 raw_boxes = list(getattr(self.detector, "last_boxes", []))
-                smoothed_boxes = self._smooth_boxes(raw_boxes)
+                if raw_boxes:
+                    self.missed_detections = 0
+                    smoothed_boxes = self._smooth_boxes(raw_boxes)
+                elif self.missed_detections < 4 and self.active_boxes:
+                    self.missed_detections += 1
+                    smoothed_boxes = self.active_boxes
+                else:
+                    smoothed_boxes = []
+
                 with self.lock:
                     self.active_boxes = smoothed_boxes
                     if detections:

@@ -906,28 +906,160 @@ with tabs[0]:
                     justify-content: center;
                     align-items: center;
                   }}
-                  img {{
+                  canvas {{
                     width: 100%;
                     height: 100%;
                     object-fit: contain;
                     display: block;
                     background: #000;
                   }}
+                  img.fallback-stream {{
+                    display: none;
+                    width: 100%;
+                    height: 100%;
+                    object-fit: contain;
+                    background: #000;
+                  }}
+                  .engine-pill {{
+                    position: absolute;
+                    top: 10px;
+                    right: 12px;
+                    background: rgba(16, 185, 129, 0.2);
+                    border: 1px solid rgba(16, 185, 129, 0.4);
+                    color: #34d399;
+                    font-size: 10px;
+                    font-weight: 700;
+                    padding: 2px 7px;
+                    border-radius: 4px;
+                    pointer-events: none;
+                    display: flex;
+                    align-items: center;
+                    gap: 5px;
+                    z-index: 5;
+                    backdrop-filter: blur(4px);
+                  }}
+                  .engine-dot {{
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 50%;
+                    background: #10b981;
+                  }}
                 </style>
                 </head>
                 <body>
                   <div class="player-container">
-                    <img id="stream" src="http://localhost:8088/surveillance_feed" alt="Surveillance Stream" />
+                    <canvas id="stream-canvas" width="640" height="360"></canvas>
+                    <img id="fallback-stream" class="fallback-stream" alt="Surveillance Stream" />
+                    <div class="engine-pill">
+                      <span class="engine-dot"></span>
+                      <span>CONTINUOUS VSYNC FEED</span>
+                    </div>
                   </div>
                   <script>
                     const host = window.location.hostname || 'localhost';
-                    const img = document.getElementById('stream');
-                    img.src = 'http://' + host + ':8088/surveillance_feed?t=' + Date.now();
-                    img.onerror = function() {{
-                      setTimeout(() => {{
-                        img.src = 'http://' + host + ':8088/surveillance_feed?t=' + Date.now();
-                      }}, 800);
-                    }};
+                    const streamUrl = 'http://' + host + ':8088/surveillance_feed';
+                    const canvas = document.getElementById('stream-canvas');
+                    const ctx = canvas.getContext('2d', {{ alpha: false, desynchronized: true }});
+                    const fallbackImg = document.getElementById('fallback-stream');
+
+                    let nextBitmap = null;
+                    let isRendering = false;
+
+                    function renderLoop() {{
+                      if (nextBitmap) {{
+                        if (canvas.width !== nextBitmap.width || canvas.height !== nextBitmap.height) {{
+                          canvas.width = nextBitmap.width;
+                          canvas.height = nextBitmap.height;
+                        }}
+                        // Atomic GPU blit synchronized with monitor VSync - zero clearing, zero flicker
+                        ctx.drawImage(nextBitmap, 0, 0);
+                        nextBitmap.close();
+                        nextBitmap = null;
+                      }}
+                      requestAnimationFrame(renderLoop);
+                    }}
+
+                    function findHeaderEnd(buf) {{
+                      for (let i = 0; i < buf.length - 3; i++) {{
+                        if (buf[i] === 13 && buf[i+1] === 10 && buf[i+2] === 13 && buf[i+3] === 10) {{
+                          return i;
+                        }}
+                      }}
+                      return -1;
+                    }}
+
+                    async function startContinuousStream() {{
+                      try {{
+                        const response = await fetch(streamUrl);
+                        if (!response.body) throw new Error("ReadableStream not supported");
+                        const reader = response.body.getReader();
+
+                        if (!isRendering) {{
+                          isRendering = true;
+                          requestAnimationFrame(renderLoop);
+                        }}
+
+                        let buffer = new Uint8Array(0);
+
+                        while (true) {{
+                          const {{ value, done }} = await reader.read();
+                          if (done) break;
+
+                          const combined = new Uint8Array(buffer.length + value.length);
+                          combined.set(buffer);
+                          combined.set(value, buffer.length);
+                          buffer = combined;
+
+                          while (true) {{
+                            const headerEnd = findHeaderEnd(buffer);
+                            if (headerEnd === -1) break;
+
+                            let headerStr = '';
+                            const scanLen = Math.min(headerEnd, 200);
+                            for (let i = 0; i < scanLen; i++) {{
+                              headerStr += String.fromCharCode(buffer[i]);
+                            }}
+
+                            const match = /content-length:\s*(\d+)/i.exec(headerStr);
+                            if (!match) {{
+                              buffer = buffer.subarray(headerEnd + 4);
+                              continue;
+                            }}
+
+                            const contentLength = parseInt(match[1], 10);
+                            const bodyStart = headerEnd + 4;
+                            const bodyEnd = bodyStart + contentLength;
+
+                            if (buffer.length < bodyEnd) {{
+                              break; // Need more incoming bytes
+                            }}
+
+                            const jpegSlice = buffer.slice(bodyStart, bodyEnd);
+                            buffer = buffer.subarray(bodyEnd);
+
+                            try {{
+                              // Hardware decode off main thread on GPU
+                              const blob = new Blob([jpegSlice], {{ type: 'image/jpeg' }});
+                              const bmp = await createImageBitmap(blob);
+                              if (nextBitmap) nextBitmap.close();
+                              nextBitmap = bmp;
+                            }} catch (e) {{}}
+                          }}
+                        }}
+                      }} catch (err) {{
+                        console.warn("VSync canvas reconnecting or falling back...", err);
+                        canvas.style.display = 'none';
+                        fallbackImg.style.display = 'block';
+                        fallbackImg.src = streamUrl + '?t=' + Date.now();
+                        fallbackImg.onerror = function() {{
+                          setTimeout(() => {{
+                            fallbackImg.src = streamUrl + '?t=' + Date.now();
+                          }}, 1000);
+                        }};
+                      }}
+                    }}
+
+                    startContinuousStream();
                   </script>
                 </body>
                 </html>
@@ -995,7 +1127,8 @@ with tabs[0]:
                             _, p_buf = cv2.imencode('.jpg', paused_frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
                             p_bytes = p_buf.tobytes()
                             phone_mgr.broadcast_surveillance_frame(p_bytes)
-                            frame_display.image(p_bytes, width='stretch')
+                            if not use_hw_stream:
+                                frame_display.image(p_bytes, width='stretch')
                         time.sleep(0.04)
                         continue
 

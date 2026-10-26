@@ -29,12 +29,13 @@ def draw_player_overlay(
 
     h, w = frame.shape[:2]
 
-    # --- 1. SMOOTH GRADIENT BARS (Cinema Fade) ---
     # Top Gradient: Fades from 70% dark at top to 0% at y=top_bar_h
     top_bar_h = min(46, int(h * 0.15))
-    for y in range(top_bar_h):
-        alpha = 0.70 * (1.0 - (y / top_bar_h)) ** 1.2
-        frame[y, :] = (frame[y, :] * (1.0 - alpha) + np.array([8, 10, 14]) * alpha).astype(np.uint8)
+    if top_bar_h > 0:
+        y_r = 1.0 - (np.arange(top_bar_h, dtype=np.float32) / float(top_bar_h))
+        alphas = (0.70 * (y_r ** 1.2))[:, None, None]
+        top_roi = frame[:top_bar_h, :].astype(np.float32)
+        frame[:top_bar_h, :] = (top_roi * (1.0 - alphas) + np.array([8.0, 10.0, 14.0], dtype=np.float32) * alphas).astype(np.uint8)
 
     # Bottom Gradient: Fades from 0% at h - bot_bar_h to 88% dark at bottom
     bot_bar_h = min(68, int(h * 0.22))
