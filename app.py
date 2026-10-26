@@ -873,13 +873,74 @@ with tabs[0]:
             import gc
             gc.set_threshold(50000, 20, 20)
 
-            # Render initial standby or cached frame immediately so player is never blank
-            if st.session_state.get("last_annotated_frame") is not None:
-                _, init_buf = cv2.imencode('.jpg', st.session_state["last_annotated_frame"], [cv2.IMWRITE_JPEG_QUALITY, 75])
-                frame_display.image(init_buf.tobytes(), width='stretch')
+            use_hw_stream = rendering_engine.startswith("🚀")
+            if use_hw_stream:
+                import streamlit.components.v1 as components
+                stream_html = f"""
+                <!DOCTYPE html>
+                <html>
+                <head>
+                <meta charset="utf-8">
+                <style>
+                  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+                  body {{
+                    background: transparent;
+                    overflow: hidden;
+                    display: flex;
+                    justify-content: center;
+                    align-items: center;
+                    width: 100%;
+                    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+                  }}
+                  .player-container {{
+                    position: relative;
+                    width: 100%;
+                    max-width: 100%;
+                    aspect-ratio: 16 / 9;
+                    background: #000;
+                    border-radius: 12px;
+                    overflow: hidden;
+                    box-shadow: 0 8px 30px rgba(0,0,0,0.6);
+                    border: 1px solid rgba(255,255,255,0.12);
+                    display: flex;
+                    justify-content: center;
+                    align-items: center;
+                  }}
+                  img {{
+                    width: 100%;
+                    height: 100%;
+                    object-fit: contain;
+                    display: block;
+                    background: #000;
+                  }}
+                </style>
+                </head>
+                <body>
+                  <div class="player-container">
+                    <img id="stream" src="http://localhost:8088/surveillance_feed" alt="Surveillance Stream" />
+                  </div>
+                  <script>
+                    const host = window.location.hostname || 'localhost';
+                    const img = document.getElementById('stream');
+                    img.src = 'http://' + host + ':8088/surveillance_feed?t=' + Date.now();
+                    img.onerror = function() {{
+                      setTimeout(() => {{
+                        img.src = 'http://' + host + ':8088/surveillance_feed?t=' + Date.now();
+                      }}, 800);
+                    }};
+                  </script>
+                </body>
+                </html>
+                """
+                with frame_display:
+                    components.html(stream_html, height=430)
             else:
-                _init_standby = generate_standby_frame(width=640, height=360, camera_name=active_cam_label, source_type_label=source_type)
-                frame_display.image(cv2.cvtColor(_init_standby, cv2.COLOR_BGR2RGB), channels="RGB", width='stretch')
+                if st.session_state.get("last_annotated_frame") is not None:
+                    _, init_buf = cv2.imencode('.jpg', st.session_state["last_annotated_frame"], [cv2.IMWRITE_JPEG_QUALITY, 75])
+                    frame_display.image(init_buf.tobytes(), width='stretch')
+                else:
+                    _init_standby = generate_standby_frame(width=640, height=360, camera_name=active_cam_label, source_type_label=source_type)
+                    frame_display.image(cv2.cvtColor(_init_standby, cv2.COLOR_BGR2RGB), channels="RGB", width='stretch')
 
             # Render initial metadata card once
             player_meta_display.markdown(
@@ -1011,8 +1072,9 @@ with tabs[0]:
                     # Push frame to native hardware-accelerated browser stream for external mobile clients
                     phone_mgr.broadcast_surveillance_frame(jpeg_bytes)
 
-                    # Update Streamlit dashboard image display (native WebSocket streaming)
-                    frame_display.image(jpeg_bytes, width='stretch')
+                    # Update Streamlit dashboard image display if using standard WebSocket mode
+                    if not use_hw_stream:
+                        frame_display.image(jpeg_bytes, width='stretch')
 
                     # Process alert triggers and risk evaluation
                     if new_detections:
