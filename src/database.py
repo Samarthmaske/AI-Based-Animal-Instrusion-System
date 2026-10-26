@@ -79,6 +79,19 @@ def log_detection(animal_name, confidence, risk_level, camera_id, camera_loc, di
             _OWNED_CONNECTION_IDS.discard(id(conn))
 
 
+def log_detection_async(animal_name, confidence, risk_level, camera_id, camera_loc, distance_km):
+    """Insert a detection record asynchronously in a background daemon thread.
+
+    Prevents SQLite disk commit (fsync) I/O from stalling the live video rendering loop.
+    """
+    import threading
+    threading.Thread(
+        target=log_detection,
+        args=(animal_name, confidence, risk_level, camera_id, camera_loc, distance_km),
+        daemon=True,
+    ).start()
+
+
 def get_all_detections():
     """Return all detection records as a pandas DataFrame."""
     conn = get_connection()

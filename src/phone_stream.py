@@ -1,10 +1,12 @@
 import io
 import json
 import socket
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from collections import deque
 import cv2
 import numpy as np
 
@@ -329,6 +331,14 @@ class PhoneCameraManager:
             def log_message(self, format, *args):
                 pass  # Suppress HTTP server console clutter
 
+            def do_OPTIONS(self):
+                self.send_response(204)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "*")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+                self.end_headers()
+
             def do_GET(self):
                 if self.path == "/" or self.path.startswith("/?"):
                     self.send_response(200)
@@ -358,6 +368,9 @@ class PhoneCameraManager:
                     self.send_header("Pragma", "no-cache")
                     self.send_header("Expires", "0")
                     self.send_header("Access-Control-Allow-Origin", "*")
+                    self.send_header("Access-Control-Allow-Private-Network", "true")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                    self.send_header("Access-Control-Allow-Headers", "*")
                     self.end_headers()
 
                     last_seq = -1
@@ -471,6 +484,9 @@ class FastLiveCapture:
         self.stopped = False
         self.lock = threading.Lock()
         self.new_frame_event = threading.Event()
+        is_net = isinstance(src, str) and (src.startswith("http://") or src.startswith("https://") or src.startswith("rtsp://"))
+        self.frame_queue = deque(maxlen=45 if is_net else 2)
+        self.latest_frame = None
         self.frame = None
         self._frame_seq = 0
         self.is_opened = False
@@ -486,12 +502,26 @@ class FastLiveCapture:
         else:
             if isinstance(src, str) and (src.startswith("http://") or src.startswith("https://") or src.startswith("rtsp://")):
                 import os
-                os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "analyzeduration;1000000|probesize;1000000|reconnect;1|reconnect_streamed;1|reconnect_delay_max;2")
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "analyzeduration;1000000|probesize;1000000|reconnect;1|reconnect_streamed;1|reconnect_delay_max;3|http_persistent;1|buffer_size;1048576"
                 self.cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG)
+            elif isinstance(src, int) and sys.platform == "win32":
+                self.cap = cv2.VideoCapture(src, cv2.CAP_DSHOW)
+                if not self.cap.isOpened():
+                    self.cap = cv2.VideoCapture(src)
             else:
                 self.cap = cv2.VideoCapture(src)
-            if isinstance(src, str):
+
+            # Enable hardware MJPG format and drop internal buffer for physical webcams
+            if isinstance(src, int):
+                try:
+                    self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc('M', 'J', 'P', 'G'))
+                    self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                    self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                    self.cap.set(cv2.CAP_PROP_FPS, 30)
+                except Exception:
+                    pass
                 self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
             self.is_opened = self.cap.isOpened()
             if not self.is_opened and isinstance(src, str) and (src.startswith("http://") or src.startswith("https://")):
                 time.sleep(0.4)
@@ -526,27 +556,20 @@ class FastLiveCapture:
 
     def _video_worker(self):
         target_dt = 1.0 / max(10.0, min(120.0, getattr(self, "fps", 30.0)))
-        last_read_perf = time.perf_counter()
         while not self.stopped:
             grabbed, frame = self.cap.read()
             if not grabbed:
-                time.sleep(0.01)
+                time.sleep(0.005)
                 continue
             frame = self._resize(frame)
             with self.lock:
+                self.latest_frame = frame
                 self.frame = frame
+                self.frame_queue.append(frame)
                 self._frame_seq += 1
             self.new_frame_event.set()
 
-            # Enforce normal 1.0x playback speed by pacing reads at native framerate
-            now = time.perf_counter()
-            elapsed = now - last_read_perf
-            delay = target_dt - elapsed
-            if delay > 0.001:
-                time.sleep(delay)
-                last_read_perf = time.perf_counter()
-            else:
-                last_read_perf = now
+            time.sleep(0.001)
 
     def _snapshot_worker(self):
         import urllib.request
@@ -558,7 +581,9 @@ class FastLiveCapture:
                 if frame is not None:
                     frame = self._resize(frame)
                     with self.lock:
+                        self.latest_frame = frame
                         self.frame = frame
+                        self.frame_queue.append(frame)
                         self._frame_seq += 1
                     self.new_frame_event.set()
             except Exception:
@@ -568,8 +593,10 @@ class FastLiveCapture:
     def read(self):
         """Standard backwards-compatible read for OpenCV interface."""
         with self.lock:
-            if self.frame is not None:
-                return True, self.frame.copy()
+            if self.frame_queue:
+                return True, self.frame_queue.popleft()
+            if self.latest_frame is not None:
+                return True, self.latest_frame
             return False, None
 
     def read_new(self, last_seq: int, timeout: float = 0.04):
@@ -581,16 +608,23 @@ class FastLiveCapture:
             return False, None, last_seq
 
         with self.lock:
-            if self._frame_seq != last_seq and self.frame is not None:
-                return True, self.frame.copy(), self._frame_seq
+            if self.frame_queue:
+                return True, self.frame_queue.popleft(), self._frame_seq
+            if self._frame_seq != last_seq and self.latest_frame is not None:
+                return True, self.latest_frame, self._frame_seq
 
-        self.new_frame_event.wait(timeout=timeout)
         self.new_frame_event.clear()
+        if self.new_frame_event.wait(timeout=timeout):
+            with self.lock:
+                if self.frame_queue:
+                    return True, self.frame_queue.popleft(), self._frame_seq
+                if self._frame_seq != last_seq and self.latest_frame is not None:
+                    return True, self.latest_frame, self._frame_seq
 
         with self.lock:
-            if self._frame_seq != last_seq and self.frame is not None:
-                return True, self.frame.copy(), self._frame_seq
-            return False, None, last_seq
+            if self.latest_frame is not None:
+                return True, self.latest_frame, self._frame_seq
+        return False, None, last_seq
 
     @property
     def frame_seq(self) -> int:

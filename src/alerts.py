@@ -416,12 +416,31 @@ class AlertManager:
         """Asynchronously dispatches send_alert in a background daemon thread so video streaming never blocks."""
         def _worker():
             try:
+                alert_users = users
+                if alert_users is None:
+                    try:
+                        from src.database import get_all_users
+                        local_users = get_all_users()
+                        fb_users = self.get_firebase_users()
+                        existing_emails = {u.get("email") for u in local_users if u.get("email")}
+                        alert_users = local_users.copy()
+                        for fb_u in fb_users:
+                            if fb_u.get("email") not in existing_emails and fb_u.get("email") != "Unknown":
+                                alert_users.append({
+                                    "username": fb_u.get("email").split("@")[0],
+                                    "email": fb_u.get("email"),
+                                    "phone": fb_u.get("phone") if fb_u.get("phone") != "Not Provided" else None,
+                                })
+                    except Exception as db_err:
+                        print(f"Async alert user resolution error: {db_err}")
+                        alert_users = []
+
                 res = self.send_alert(
                     risk_level=risk_level,
                     animal_name=animal_name,
                     distance_km=distance_km,
                     camera_id=camera_id,
-                    users=users,
+                    users=alert_users,
                     detect_only_dangerous=detect_only_dangerous,
                     confidence=confidence,
                 )

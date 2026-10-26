@@ -39,10 +39,11 @@ def draw_player_overlay(
     # Bottom Gradient: Fades from 0% at h - bot_bar_h to 88% dark at bottom
     bot_bar_h = min(68, int(h * 0.22))
     start_bot_y = h - bot_bar_h
-    for y in range(bot_bar_h):
-        cur_y = start_bot_y + y
-        alpha = 0.88 * (y / bot_bar_h) ** 1.3
-        frame[cur_y, :] = (frame[cur_y, :] * (1.0 - alpha) + np.array([6, 8, 12]) * alpha).astype(np.uint8)
+    if bot_bar_h > 0:
+        y_r = (np.arange(bot_bar_h, dtype=np.float32) / float(bot_bar_h)) ** 1.3
+        alphas = (0.88 * y_r)[:, None, None]
+        bot_roi = frame[start_bot_y:h, :].astype(np.float32)
+        frame[start_bot_y:h, :] = (bot_roi * (1.0 - alphas) + np.array([6.0, 8.0, 12.0], dtype=np.float32) * alphas).astype(np.uint8)
 
     # --- 2. TOP BAR CONTROLS ---
     # Top-left Camera Info
@@ -98,6 +99,23 @@ def draw_player_overlay(
         pause_txt = "PAUSED" if is_paused else "READY"
         t_sz = cv2.getTextSize(pause_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)[0]
         cv2.putText(frame, pause_txt, (cx - t_sz[0] // 2, cy + r + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (230, 235, 245), 1, cv2.LINE_AA)
+
+    # Sensor dark warning if live camera sensor is outputting completely black frames (shutter closed)
+    if is_live and not is_paused and frame.mean() < 3.0:
+        cx, cy = w // 2, h // 2
+        warn_title = "WEBCAM SENSOR BLACK (SHUTTER CLOSED)"
+        warn_sub = "Please slide open your laptop camera privacy shutter"
+        t_sz = cv2.getTextSize(warn_title, cv2.FONT_HERSHEY_SIMPLEX, 0.50, 2)[0]
+        s_sz = cv2.getTextSize(warn_sub, cv2.FONT_HERSHEY_SIMPLEX, 0.38, 1)[0]
+        box_w = max(t_sz[0], s_sz[0]) + 36
+        box_h = 58
+        by1, by2 = cy - box_h // 2, cy + box_h // 2
+        bx1, bx2 = cx - box_w // 2, cx + box_w // 2
+        if by1 >= 0 and by2 <= h and bx1 >= 0 and bx2 <= w:
+            frame[by1:by2, bx1:bx2] = (30, 36, 48)
+            cv2.rectangle(frame, (bx1, by1), (bx2, by2), (0, 180, 255), 2, cv2.LINE_AA)
+            cv2.putText(frame, warn_title, (cx - t_sz[0] // 2, cy - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 210, 255), 2, cv2.LINE_AA)
+            cv2.putText(frame, warn_sub, (cx - s_sz[0] // 2, cy + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (230, 240, 255), 1, cv2.LINE_AA)
 
     # --- 4. BOTTOM CONTROLS ---
     ctrl_y = h - 34   # Buttons and badges vertical center

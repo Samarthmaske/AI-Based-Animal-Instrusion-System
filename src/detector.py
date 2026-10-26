@@ -7,13 +7,29 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
+try:
+    import torch
+    if not torch.cuda.is_available():
+        num_cores = os.cpu_count() or 4
+        torch.set_num_threads(max(1, min(4, num_cores // 2)))
+except Exception:
+    pass
+
 from config import ANIMAL_KEYWORDS
 
 
 class AnimalDetector:
     """Wraps YOLO detection and produces annotated frames for animal intrusion detection."""
 
-    DEFAULT_MODEL_PATH = "models/best.pt, yolov8n.pt" if os.path.exists("models/best.pt") else ("runs/detect/runs/tiger_detector/weights/best.pt, yolov8n.pt" if os.path.exists("runs/detect/runs/tiger_detector/weights/best.pt") else "yolov8n.pt")
+    DEFAULT_MODEL_PATH = (
+        "models/best.pt, models/animals80_best.pt, yolov8n.pt"
+        if os.path.exists("models/best.pt") and os.path.exists("models/animals80_best.pt")
+        else (
+            "models/best.pt, yolov8n.pt"
+            if os.path.exists("models/best.pt")
+            else "yolov8n.pt"
+        )
+    )
     DEFAULT_COOLDOWN_SECONDS = 5.0
 
     def __init__(self, model_path: str = None, cooldown_seconds: float = None):
@@ -143,29 +159,59 @@ class AnimalDetector:
             cv2.LINE_AA,
         )
 
+    @staticmethod
+    def _box_iou(b1, b2):
+        x1 = max(b1[0], b2[0])
+        y1 = max(b1[1], b2[1])
+        x2 = min(b1[2], b2[2])
+        y2 = min(b1[3], b2[3])
+        inter = max(0, x2 - x1) * max(0, y2 - y1)
+        a1 = max(0, b1[2] - b1[0]) * max(0, b1[3] - b1[1])
+        a2 = max(0, b2[2] - b2[0]) * max(0, b2[3] - b2[1])
+        union = a1 + a2 - inter
+        return (inter / union) if union > 0 else 0.0
+
     def _apply_nms(self, boxes_list, iou_thresh: float = 0.45):
-        """Perform Non-Maximum Suppression across detections from multiple models.
+        """Perform Non-Maximum Suppression with semantic cross-species disambiguation.
         
-        If two bounding boxes significantly overlap, keeps the one with higher confidence.
+        - Resolves Zebra vs Tiger pattern misclassification (Tiger priority on striped predator features).
+        - Prevents single-class specialist false positives from overriding genuine multi-class detections.
         """
         if not boxes_list:
             return []
-        sorted_boxes = sorted(boxes_list, key=lambda x: x[2], reverse=True)
+
+        # 1. Cross-Species Semantic Disambiguation
+        tiger_boxes = [b for b in boxes_list if b[1] == 'tiger']
+        resolved = []
+        for box_data, label, conf in boxes_list:
+            # A. If COCO misclassified striped tiger as zebra, give tiger precedence
+            if label == 'zebra':
+                if any(self._box_iou(box_data, tb[0]) > 0.30 for tb in tiger_boxes):
+                    continue  # Suppress false zebra
+
+            # B. Single-class specialist false positives on domestic animals/livestock
+            # If domestic animal is detected by multi-class model with solid confidence,
+            # suppress weak/medium single-class tiger false positives on that box
+            if label == 'tiger' and conf < 0.85:
+                is_false_tiger = False
+                for ob_data, olbl, oconf in boxes_list:
+                    if olbl in ['horse', 'cow', 'cattle', 'bull', 'dog', 'cat', 'sheep', 'bird', 'giraffe', 'elephant', 'bear'] and oconf >= 0.45:
+                        if self._box_iou(box_data, ob_data) > 0.35:
+                            is_false_tiger = True
+                            break
+                if is_false_tiger:
+                    continue
+
+            resolved.append((box_data, label, conf))
+
+        # 2. Sort by confidence and apply Non-Maximum Suppression
+        resolved.sort(key=lambda x: x[2], reverse=True)
         kept = []
-        for candidate in sorted_boxes:
+        for candidate in resolved:
             c_box, c_label, c_conf = candidate
             overlap = False
             for k_box, k_label, k_conf in kept:
-                x1 = max(c_box[0], k_box[0])
-                y1 = max(c_box[1], k_box[1])
-                x2 = min(c_box[2], k_box[2])
-                y2 = min(c_box[3], k_box[3])
-                inter = max(0, x2 - x1) * max(0, y2 - y1)
-                a1 = max(0, c_box[2] - c_box[0]) * max(0, c_box[3] - c_box[1])
-                a2 = max(0, k_box[2] - k_box[0]) * max(0, k_box[3] - k_box[1])
-                union = a1 + a2 - inter
-                iou = (inter / union) if union > 0 else 0.0
-                if iou > iou_thresh:
+                if self._box_iou(c_box, k_box) > iou_thresh:
                     overlap = True
                     break
             if not overlap:
@@ -176,23 +222,25 @@ class AnimalDetector:
         self,
         frame,
         detect_only_dangerous: bool = False,
-        min_confidence: float = 0.55,
+        min_confidence: float = 0.35,
         ignore_marine: bool = False,
+        draw: bool = True,
     ):
         """Process an OpenCV frame and return annotated frame plus detected animal info.
 
         Parameters:
             frame: BGR image frame from OpenCV.
             detect_only_dangerous: If True, only trigger on apex predators and dangerous animals.
-            min_confidence: Minimum detection confidence threshold (default 0.55).
+            min_confidence: Minimum detection confidence threshold (default 0.35).
             ignore_marine: If True, ignore aquatic/marine animals (Whale, Shark, Jellyfish, etc.).
+            draw: If True, draw bounding boxes onto frame; if False, skip drawing for background inference.
 
         Returns:
-            annotated_frame: Frame with drawn bounding boxes, labels, and confidences.
+            annotated_frame: Frame with drawn bounding boxes, labels, and confidences (or raw frame if draw=False).
             detected_animals: List of tuples [(animal_name, confidence), ...] for detections
                 that passed the animal filter.
         """
-        annotated_frame = frame.copy()
+        annotated_frame = frame.copy() if draw else frame
         raw_boxes = []
         now = time.time()
 
@@ -228,17 +276,18 @@ class AnimalDetector:
                     box_data = self._extract_xyxy(box.xyxy[0]).astype(int).tolist()
                     raw_boxes.append((box_data, label, confidence))
 
-        # Perform cross-model NMS to suppress overlapping false detections (e.g., dog vs whale)
+        # Perform cross-model NMS and semantic disambiguation
         nms_boxes = self._apply_nms(raw_boxes, iou_thresh=0.45)
         self.last_boxes = nms_boxes
 
         detected_animals = {}
         for box_data, label, confidence in nms_boxes:
-            self._draw_detection(annotated_frame, box_data, label, confidence)
+            if draw:
+                self._draw_detection(annotated_frame, box_data, label, confidence)
             if label not in detected_animals or confidence > detected_animals[label]:
                 detected_animals[label] = confidence
 
-        # If tiger model detected 'tiger', suppress any false 'zebra' misclassification from base COCO model
+        # Safety check: if tiger is detected, remove any duplicate zebra entries
         if "tiger" in detected_animals and "zebra" in detected_animals:
             del detected_animals["zebra"]
 
@@ -287,10 +336,15 @@ class AsyncAnimalDetector:
         *args,
         **kwargs,
     ):
-        """Pass the latest video frame to the background detector without blocking playback."""
+        """Pass the latest video frame to the background detector without blocking playback.
+
+        Only copies when the background worker is idle and ready for a new frame,
+        eliminating redundant per-frame allocations during high-framerate video playback.
+        """
         with self.lock:
-            self.pending_frame = (frame.copy(), detect_only_dangerous, min_confidence, ignore_marine)
-        self.new_frame_event.set()
+            if self.pending_frame is None:
+                self.pending_frame = (frame.copy(), detect_only_dangerous, min_confidence, ignore_marine)
+                self.new_frame_event.set()
 
     @staticmethod
     def _box_iou(b1, b2):
@@ -344,12 +398,15 @@ class AsyncAnimalDetector:
 
             frame, detect_only_dangerous, min_confidence, ignore_marine = item
             try:
-                _, detections = self.detector.process_video_frame(
-                    frame,
-                    detect_only_dangerous=detect_only_dangerous,
-                    min_confidence=min_confidence,
-                    ignore_marine=ignore_marine,
-                )
+                import torch
+                with torch.inference_mode():
+                    _, detections = self.detector.process_video_frame(
+                        frame,
+                        detect_only_dangerous=detect_only_dangerous,
+                        min_confidence=min_confidence,
+                        ignore_marine=ignore_marine,
+                        draw=False,
+                    )
                 raw_boxes = list(getattr(self.detector, "last_boxes", []))
                 smoothed_boxes = self._smooth_boxes(raw_boxes)
                 with self.lock:
@@ -358,6 +415,7 @@ class AsyncAnimalDetector:
                         self.pending_alerts.extend(detections)
             except Exception:
                 pass
+            time.sleep(0.005)
 
     def render_and_get_alerts(self, frame):
         """Draw active detection bounding boxes onto current frame (<1ms) and return new alert triggers."""
@@ -366,11 +424,10 @@ class AsyncAnimalDetector:
             alerts = list(self.pending_alerts)
             self.pending_alerts.clear()
 
-        annotated = frame.copy()
         for box_data, label, conf in boxes:
-            self.detector._draw_detection(annotated, box_data, label, conf)
+            self.detector._draw_detection(frame, box_data, label, conf)
 
-        return annotated, alerts
+        return frame, alerts
 
     def clear(self):
         with self.lock:
